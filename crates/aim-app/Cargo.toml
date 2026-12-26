@@ -1,0 +1,65 @@
+[package]
+name = "aim-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description.workspace = true
+default-run = "appimagemanager"
+
+[[bin]]
+name = "appimagemanager"
+path = "src/main.rs"
+
+[[bin]]
+name = "appimagemanager-helper"
+path = "src/bin/appimagemanager-helper.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:aim-gui"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aim-core.workspace = true
+aim-gui = { workspace = true, optional = true }
+clap.workspace = true
+clap_complete.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[package.metadata.deb]
+name = "appimagemanager"
+maintainer = "Tuncay Eşsiz <tuncayessiz9@gmail.com>"
+copyright = "2025-2026, Tuncay Eşsiz <tuncayessiz9@gmail.com>"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+Adds AppImages to the application menu, keeps them up to date, and removes them
+again, from a GTK window or from the command line. The name, icon, and version
+of a file are read without running it. Launch arguments, environment variables,
+and sandbox switches can be set for each app."""
+depends = "$auto, libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.5), policykit-1 | pkexec, desktop-file-utils, libgtk-3-bin | gtk-update-icon-cache"
+recommends = "libfuse2t64 | libfuse2, bubblewrap"
+section = "utils"
+priority = "optional"
+# `target/release/` is a cargo-deb keyword for the workspace build directory, not a real path.
+# Everything else is relative to this file.
+assets = [
+    ["target/release/appimagemanager", "usr/bin/appimagemanager", "755"],
+    ["target/release/appimagemanager-helper", "usr/lib/appimagemanager/appimagemanager-helper", "755"],
+    ["../../data/io.github.tunjayoff.AppImageManager.desktop", "usr/share/applications/io.github.tunjayoff.AppImageManager.desktop", "644"],
+    ["../../data/io.github.tunjayoff.AppImageManager.metainfo.xml", "usr/share/metainfo/io.github.tunjayoff.AppImageManager.metainfo.xml", "644"],
+    ["../../data/io.github.tunjayoff.AppImageManager.policy", "usr/share/polkit-1/actions/io.github.tunjayoff.AppImageManager.policy", "644"],
+    ["../../data/icons/hicolor/256x256/apps/io.github.tunjayoff.AppImageManager.png", "usr/share/icons/hicolor/256x256/apps/io.github.tunjayoff.AppImageManager.png", "644"],
+    ["../../data/icons/hicolor/scalable/apps/io.github.tunjayoff.AppImageManager.svg", "usr/share/icons/hicolor/scalable/apps/io.github.tunjayoff.AppImageManager.svg", "644"],
+]

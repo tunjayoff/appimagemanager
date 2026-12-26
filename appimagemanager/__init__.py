@@ -1,1 +1,0 @@
-# appimagemanager package 

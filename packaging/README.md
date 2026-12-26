@@ -1,63 +1,36 @@
 # Packaging
 
-This directory contains packaging files for distributing AppImage Manager.
+| Format | Defined in | Build with |
+| --- | --- | --- |
+| Arch Linux | [`arch/PKGBUILD`](arch/PKGBUILD) | `makepkg` |
+| Debian, Ubuntu | `[package.metadata.deb]` in [`crates/aim-app/Cargo.toml`](../crates/aim-app/Cargo.toml) | `cargo deb -p aim-app` |
+| `~/.local` | [`Makefile`](../Makefile) | `make install-user` |
 
-## Available Packages
+`cargo deb` comes from `cargo install cargo-deb`. Pushing a `v*` tag makes
+`.github/workflows/release.yml` publish the `.deb`, a tarball for x86_64 and `SHA256SUMS.txt`.
 
-| Distribution | Format | Directory |
-|-------------|--------|-----------|
-| Arch Linux | AUR (PKGBUILD) | [arch/](arch/) |
-| Ubuntu/Debian | DEB | Use `build_and_install.sh` |
+## Files to install
 
-## Installation
+| Source | Destination |
+| --- | --- |
+| `target/release/appimagemanager` | `/usr/bin/` |
+| `target/release/appimagemanager-helper` | `/usr/lib/appimagemanager/` |
+| `data/*.desktop` | `/usr/share/applications/` |
+| `data/*.metainfo.xml` | `/usr/share/metainfo/` |
+| `data/*.policy` | `/usr/share/polkit-1/actions/` |
+| `data/icons/hicolor/` | `/usr/share/icons/hicolor/` |
 
-### Arch Linux (AUR)
+The path of the helper is fixed. PolicyKit authorizes it by its absolute path, which is written in
+`data/io.github.tunjayoff.AppImageManager.policy` and in `SYSTEM_HELPER_PATH` in
+`crates/aim-core/src/paths.rs`. A distribution that uses `/usr/libexec` has to change both.
 
-```bash
-# Using yay
-yay -S appimagemanager
+`make completions` writes the scripts for Bash, Zsh and Fish to `target/completions/`. The Arch package
+installs them; the `.deb` does not.
 
-# Using paru
-paru -S appimagemanager
+## Dependencies
 
-# Manual
-git clone https://aur.archlinux.org/appimagemanager.git
-cd appimagemanager
-makepkg -si
-```
+GTK 4.14 and Libadwaita 1.5 are required, except for a build with `--no-default-features`, which has
+only the command line. SQLite is compiled in.
 
-### Ubuntu / Debian
-
-Download the `.deb` package from the [Releases](https://github.com/tunjayoff/appimagemanager/releases) page:
-
-```bash
-# Download and install
-wget https://github.com/tunjayoff/appimagemanager/releases/latest/download/appimagemanager_1.0.1_amd64.deb
-sudo dpkg -i appimagemanager_*.deb
-sudo apt --fix-broken install
-```
-
-Or build from source:
-
-```bash
-git clone https://github.com/tunjayoff/appimagemanager.git
-cd appimagemanager
-./build_and_install.sh
-```
-
-### Other Distributions
-
-Install via pip:
-
-```bash
-pip install appimagemanager
-```
-
-Or run from source:
-
-```bash
-git clone https://github.com/tunjayoff/appimagemanager.git
-cd appimagemanager
-pip install -r requirements.txt
-python -m appimagemanager
-```
+System-wide installs need `pkexec`. `update-desktop-database` and `gtk-update-icon-cache` make new menu
+entries and icons show up at once. `bubblewrap` and FUSE 2 are optional.

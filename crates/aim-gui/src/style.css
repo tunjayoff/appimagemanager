@@ -1,0 +1,176 @@
+/* Surfaces and borders use @accent_bg_color. @accent_color ignores the accent colour of the
+   system, so coloured text gets the .accent, .error, .warning or .success class instead. */
+
+/* Library */
+.app-card {
+  padding: 14px;
+  border-radius: 14px;
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+.app-grid {
+  background: none;
+  padding: 18px 6px;
+}
+.app-grid > child,
+.app-grid > child:hover,
+.app-grid > child:active {
+  margin: 6px;
+  padding: 0;
+  border-radius: 14px;
+  background: none;
+}
+.app-grid > child:hover .app-card {
+  background-color: mix(@card_bg_color, @accent_bg_color, 0.06);
+}
+.app-name {
+  font-weight: 700;
+}
+
+/* The text colour comes from .accent, .error or .warning */
+.pill-status {
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 0.82em;
+  font-weight: 600;
+}
+.pill-status.update {
+  background-color: alpha(@accent_bg_color, 0.15);
+}
+.pill-status.issue {
+  background-color: alpha(@error_bg_color, 0.15);
+}
+.pill-status.caution {
+  background-color: alpha(@warning_bg_color, 0.15);
+}
+
+.filter-pill {
+  border-radius: 999px;
+  padding: 4px 12px;
+  min-height: 24px;
+  font-weight: 600;
+}
+.filter-pill:checked {
+  background-color: alpha(@accent_bg_color, 0.18);
+}
+.filter-pill .count {
+  opacity: 0.65;
+  font-feature-settings: "tnum";
+  font-weight: 400;
+  margin-left: 6px;
+}
+
+/* Sidebar */
+.accordion-header {
+  margin: 0 6px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  font-size: 0.9em;
+  color: alpha(currentColor, 0.75);
+}
+.accordion-header .chevron {
+  transition: -gtk-icon-transform 200ms ease;
+}
+.accordion-header:not(.expanded) .chevron {
+  -gtk-icon-transform: rotate(-90deg);
+}
+.accordion-header:not(.expanded) .chevron:dir(rtl) {
+  -gtk-icon-transform: rotate(90deg);
+}
+.sidebar-count {
+  font-feature-settings: "tnum";
+}
+.sidebar-count:not(.pill-status) {
+  opacity: 0.65;
+}
+.sidebar-count.pill-status:not(.caution) {
+  background-color: alpha(currentColor, 0.1);
+}
+/* Lists inside a section are denser than the page list above them */
+.accordion .navigation-sidebar > row {
+  min-height: 30px;
+}
+.filter-list > row:selected {
+  background-color: alpha(@accent_bg_color, 0.18);
+}
+.filter-list > row.group-start {
+  margin-top: 10px;
+}
+.readiness {
+  margin: 6px 14px 12px;
+  font-size: 0.9em;
+}
+
+/* Drag and drop */
+.drop-scrim {
+  background-color: alpha(@window_bg_color, 0.82);
+}
+.drop-frame {
+  margin: 18px;
+  border: 2px dashed @accent_bg_color;
+  border-radius: 20px;
+  background-color: alpha(@accent_bg_color, 0.10);
+}
+.drop-frame.solid {
+  border-style: solid;
+}
+.drop-plate {
+  padding: 28px 40px;
+  border-radius: 20px;
+  background-color: @popover_bg_color;
+  color: @popover_fg_color;
+  box-shadow: 0 4px 24px alpha(black, 0.18);
+}
+
+/* Storage */
+.storage-card {
+  padding: 18px;
+  border-radius: 14px;
+}
+.storage-bar {
+  border-radius: 5px;
+  background-color: alpha(@window_fg_color, 0.08);
+}
+.seg {
+  min-height: 10px;
+  min-width: 1px;
+}
+.swatch {
+  min-width: 10px;
+  min-height: 10px;
+  border-radius: 3px;
+}
+.seg.library,
+.swatch.library {
+  background-color: @accent_bg_color;
+}
+.seg.extracted,
+.swatch.extracted {
+  background-color: alpha(@accent_bg_color, 0.55);
+}
+.seg.system,
+.swatch.system {
+  background-color: alpha(@window_fg_color, 0.35);
+}
+
+/* Detail page and install dialog */
+.notice,
+.upgrade-card {
+  padding: 14px;
+  border-radius: 14px;
+}
+.notice.issue {
+  background-color: mix(@card_bg_color, @error_bg_color, 0.10);
+}
+.notice.caution {
+  background-color: mix(@card_bg_color, @warning_bg_color, 0.10);
+}
+.command-preview {
+  font-size: 0.9em;
+  padding: 12px;
+  border-radius: 12px;
+  background-color: alpha(@window_fg_color, 0.05);
+}
+.monospace-value .subtitle {
+  font-family: monospace;
+  font-size: 0.9em;
+}

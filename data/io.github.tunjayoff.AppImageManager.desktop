@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=AppImage Manager
+GenericName=AppImage Package Manager
+GenericName[tr]=AppImage Paket Yöneticisi
+Comment=Install, update, and remove AppImages
+Comment[tr]=AppImage kurun, güncelleyin ve kaldırın
+Exec=appimagemanager %F
+Icon=io.github.tunjayoff.AppImageManager
+Terminal=false
+Categories=System;PackageManager;
+Keywords=AppImage;Package;Manager;Install;Sandbox;
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;
+StartupNotify=true
+StartupWMClass=io.github.tunjayoff.AppImageManager

@@ -1,0 +1,71 @@
+[workspace]
+members = [
+    "crates/aim-core",
+    "crates/aim-gui",
+    "crates/aim-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+authors = ["Tuncay Eşsiz <tuncayessiz9@gmail.com>"]
+repository = "https://github.com/tunjayoff/appimagemanager"
+description = "Install, update, and remove AppImages on Linux"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+doc_markdown = "allow"
+
+[workspace.dependencies]
+aim-core = { path = "crates/aim-core" }
+aim-gui = { path = "crates/aim-gui" }
+async-channel = "2"
+backhand = { version = "0.25", features = ["gzip", "xz", "zstd", "lz4"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
+directories = "6"
+goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
+gtk4 = { version = "0.11", features = ["v4_14"] }
+hex = "0.4"
+libadwaita = { version = "0.9", features = ["v1_5"] }
+notify = "8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "process", "sync", "time", "macros"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+which = "8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

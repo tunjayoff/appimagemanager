@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>AppImage Manager</vendor>
+  <vendor_url>https://github.com/tunjayoff/appimagemanager</vendor_url>
+
+  <action id="io.github.tunjayoff.AppImageManager.system-manage">
+    <description>Install or remove system-wide AppImage applications</description>
+    <description xml:lang="tr">Sistem genelinde AppImage uygulamalarını kur veya kaldır</description>
+    <message>Authentication is required to modify system-wide AppImage installations in /opt/appimage-manager</message>
+    <message xml:lang="tr">/opt/appimage-manager içindeki sistem geneli AppImage kurulumlarını değiştirmek için kimlik doğrulama gerekiyor</message>
+    <icon_name>io.github.tunjayoff.AppImageManager</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appimagemanager/appimagemanager-helper</annotate>
+  </action>
+</policyconfig>

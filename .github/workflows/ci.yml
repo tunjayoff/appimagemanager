@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install GTK4 & Libadwaita build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config \
+            bubblewrap desktop-file-utils
+
+      # The sandbox tests skip themselves where bubblewrap does not work, so make sure it does.
+      # Ubuntu's AppArmor keeps it from creating user namespaces by default.
+      - name: Allow and check bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-pid --proc /proc true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (full workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (CLI-only / headless)
+        run: cargo clippy -p aim-app --no-default-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary (GUI + CLI)
+        run: cargo build --release --locked -p aim-app
+
+      - name: Check that the .deb package can be built
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb -p aim-app --no-build --output target/debian/
+          dpkg-deb --contents target/debian/*.deb | grep -F ./usr/lib/appimagemanager/appimagemanager-helper
+
+      - name: Build release binary (CLI-only)
+        run: cargo build --release --locked -p aim-app --no-default-features
+
+  arch-package:
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+      # Docker's default restrictions keep bubblewrap from creating namespaces.
+      options: --privileged
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git rust gtk4 libadwaita polkit \
+            desktop-file-utils gtk-update-icon-cache bubblewrap
+
+      - uses: actions/checkout@v7
+
+      # makepkg refuses to run as root. It finds the archive next to the PKGBUILD, so it builds
+      # this commit instead of downloading the tagged release.
+      - name: Prepare an unprivileged build of this commit
+        run: |
+          git config --global --add safe.directory "$PWD"
+          useradd --create-home builder
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          install -d -o builder /tmp/pkg
+          install -o builder -m644 packaging/arch/PKGBUILD packaging/arch/.SRCINFO /tmp/pkg/
+          git archive --prefix="appimagemanager-${pkgver}/" \
+            -o "/tmp/pkg/appimagemanager-${pkgver}.tar.gz" HEAD
+
+      # See the same step above. The setting belongs to the Ubuntu host, not to the container.
+      - name: Allow and check bubblewrap
+        run: |
+          setting=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$setting" ]; then echo 0 > "$setting"; fi
+          runuser -u builder -- bwrap --ro-bind / / --unshare-pid --proc /proc true
+
+      - name: Check that .SRCINFO is up to date
+        working-directory: /tmp/pkg
+        run: runuser -u builder -- makepkg --printsrcinfo | diff .SRCINFO -
+
+      - name: Build and test the package
+        working-directory: /tmp/pkg
+        run: runuser -u builder -- env HOME=/home/builder makepkg --noconfirm

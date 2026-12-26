@@ -1,219 +1,196 @@
 # AppImage Manager
 
-<p align="center">
-  <img src="resources/icon.png" alt="AppImage Manager Logo" width="150" />
-</p>
+`appimagemanager` installs AppImages on Linux, adds them to your application menu, keeps them up to
+date and removes them again, from a GTK window or from the command line.
 
-<p align="center">
-  <strong>A powerful, user-friendly AppImage management solution for Linux</strong>
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/screenshot-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="images/screenshot-light.png">
+  <img src="images/screenshot-light.png" alt="The library with installed AppImages, next to a sidebar with filters and recent downloads" width="900">
+</picture>
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Platform-Linux-green.svg" alt="Platform: Linux">
-  <img src="https://img.shields.io/badge/Python-3.8+-yellow.svg" alt="Python: 3.8+">
-</p>
+Each app has a page with its launch arguments, environment variables, sandbox switches and the exact
+command that will run:
 
----
+<img src="images/screenshot-detail.png" alt="Launch settings of one app" width="560">
 
-## 📖 Overview
+## Install
 
-AppImage Manager simplifies the process of installing, organizing, and managing AppImage applications on Linux. With an intuitive interface and powerful features, it helps you keep your AppImage collection organized and integrated with your desktop environment.
+Arch Linux, from the AUR:
 
-### 📸 Screenshot
-
-![Main Window](images/screenshot.png)
-
----
-
-## ✨ Key Features
-
-- **Multiple Installation Methods**
-  - User-level installation
-  - System-wide installation (with single sudo prompt)
-  - Custom location installation
-  - Registration without extraction
-
-- **Effortless Management**
-  - Centralized application dashboard
-  - Easy launching of installed applications
-  - Clean uninstallation process
-  - Leftover detection and cleanup
-
-- **Desktop Integration**
-  - Automatic menu entries creation
-  - Application icon extraction
-  - Improved name sanitization for better desktop integration
-
-- **User-Friendly Interface**
-  - Light and dark themes
-  - Multi-language support (English and Turkish)
-  - Intuitive navigation
-
----
-
-## 🚀 Installation
-
-### Arch Linux (AUR)
-
-```bash
-# Using yay
+```sh
 yay -S appimagemanager
-
-# Using paru
-paru -S appimagemanager
 ```
 
-### Ubuntu / Debian (.deb Package)
+Debian 13, Ubuntu 24.04 or newer, with the `.deb` from the
+[releases page](https://github.com/tunjayoff/appimagemanager/releases):
 
-Download the `.deb` package from the [Releases](https://github.com/tunjayoff/appimagemanager/releases) page:
-
-```bash
-wget https://github.com/tunjayoff/appimagemanager/releases/latest/download/appimagemanager_1.0.0_all.deb
-sudo dpkg -i appimagemanager_*.deb
-sudo apt --fix-broken install
+```sh
+sudo apt install ./appimagemanager_*.deb
 ```
 
-### Other Distributions (pip)
+From source, into `~/.local`:
 
-```bash
-pip install appimagemanager
-```
-
-### From Source
-
-```bash
+```sh
 git clone https://github.com/tunjayoff/appimagemanager.git
 cd appimagemanager
-pip install -r requirements.txt
-python -m appimagemanager
+make install-user      # make uninstall-user removes it
 ```
 
-For more details, see the [Installation Guide](documentation/installation.md).
+This needs Rust 1.89, GTK 4.14, Libadwaita 1.5 (or newer versions of each) and `pkg-config`. Package
+names are in [CONTRIBUTING.md](CONTRIBUTING.md). For a server or a minimal system, build the command
+line without GTK:
 
----
+```sh
+cargo build --release -p aim-app --no-default-features
+```
 
-## 📝 Usage
+Optional at run time: `fuse2` to mount AppImages, `bubblewrap` for the sandbox, and PolicyKit
+(`pkexec`) for system-wide installs. `appimagemanager diagnostics` shows which of them were found.
 
-### Installing AppImages
+## Usage
 
-1. Launch AppImage Manager
-2. Click the "Add" button or navigate to the installation section
-3. Browse for or drag-and-drop your AppImage file
-4. Choose your installation method:
-   - User installation (for current user only)
-   - System-wide installation (for all users)
-   - Custom location installation
-   - Register only (without extraction)
-5. Click "Install" to complete the process
+Without arguments, `appimagemanager` opens the window. With a file, it opens the install dialog:
 
-### Managing Applications
+```sh
+appimagemanager ~/Downloads/Obsidian.AppImage
+```
 
-- View all installed applications in the management section
-- Launch applications with a single click
-- Remove applications when no longer needed
-- Scan for leftover files from previous installations
+Everything else is a subcommand. Apps can be given by slug, name or UUID.
 
-For more detailed usage instructions, see the [Usage Guide](documentation/usage.md).
+```sh
+appimagemanager info Obsidian.AppImage          # read name, version and update source
+appimagemanager install Obsidian.AppImage       # install, or upgrade the installed version
+appimagemanager install -m custom -d ~/Apps Obsidian.AppImage
 
----
+appimagemanager list --check-health             # report apps with missing files
+appimagemanager run obsidian -- --disable-gpu   # start with the saved launch settings
+appimagemanager remove obsidian                 # --purge-data also deletes its settings
 
-## ⚙️ Configuration
+appimagemanager update --check-only             # look for new versions
+appimagemanager update                          # download and install them
+appimagemanager update obsidian
 
-AppImage Manager stores its configuration and data in `~/.config/appimage-manager/`:
+appimagemanager scan                            # list leftovers
+appimagemanager scan --clean                    # delete those it certainly created
+```
 
-- `settings.json`: Application preferences
-- `installed.json`: Database of managed applications
-- `appimage-manager.log`: Activity log
+`install`, `list`, `info`, `scan` and `diagnostics` accept `--json`. A failed command exits with a
+non-zero status.
 
-For more information about configuration options, see the [Configuration Guide](documentation/configuration.md).
+`info` and the install dialog never run the AppImage. They read the ELF header and the SquashFS image
+inside the file.
 
----
+### Where an app is installed
 
-## 📋 System Requirements
+`install --mode` and the install dialog offer five modes:
 
-- **Operating System**: 
-  - Arch Linux (via AUR)
-  - Ubuntu / Debian (via .deb package)
-  - Any Linux (via pip or from source)
-- **Python**: 3.8 or higher (3.10+ recommended)
-- **Dependencies**: PyQt6, python-packaging, libfuse2 (recommended)
-- **Disk Space**: ~10 MB (plus space for your applications)
+| Mode | What happens to the AppImage |
+| --- | --- |
+| `library` (default) | Copied to `~/.local/share/appimage-manager/library/` |
+| `extract` | Unpacked to `~/.local/share/appimage-manager/apps/`; runs without FUSE |
+| `system` | Unpacked to `/opt/appimage-manager/` for all users; asks for an administrator password |
+| `custom` | Unpacked into an existing folder of your choice (`--dir`) |
+| `register` | Stays where it is; only the menu entry and command are created |
 
----
+In every mode the app gets a menu entry, its icons and a command: `~/.local/bin/<slug>`, or
+`/usr/local/bin/<slug>` for `system`. A command of the same name that belongs to another program is not
+overwritten. If an install fails halfway, the previous version is restored.
 
-## 📦 Packaging
+### Updates
 
-Distribution-specific packaging files are available in the [packaging/](packaging/) directory:
+An update source is either embedded in the AppImage (`gh-releases-zsync`) or a GitHub repository that
+you enter on the app's page. The latest release is compared with the installed version, and files for
+other CPU architectures are skipped. If GitHub lists a SHA-256 digest for the file, the download has
+to match it. Launch settings survive an update.
 
-| Distribution | Package Format | Status |
-|-------------|----------------|--------|
-| Arch Linux | AUR | ✅ Available |
-| Ubuntu/Debian | DEB | ✅ Available |
-| Any Linux | pip | ✅ Available |
+The window looks for updates when it starts, unless you turn that off in the preferences. It never
+installs one by itself.
 
----
+### Sandbox
 
-## 📚 Documentation
+An app can be started in a [Bubblewrap](https://github.com/containers/bubblewrap) sandbox. It then
+sees an empty home folder of its own instead of yours, plus the folders you share with it. Network,
+graphics and audio can be switched off separately.
 
-Comprehensive documentation is available in the `documentation` directory:
+The D-Bus session bus stays reachable, because notifications and portals depend on it. An app can use
+it to talk to programs outside the sandbox, so do not rely on this to contain malware.
+[SECURITY.md](SECURITY.md) lists what is and is not isolated.
 
-- [Installation Guide](documentation/installation.md)
-- [Usage Guide](documentation/usage.md)
-- [Configuration Guide](documentation/configuration.md)
-- [Troubleshooting Guide](documentation/troubleshooting.md)
-- [Localization Guide](documentation/localization.md)
-- [Theming Guide](documentation/theming.md)
-- [Developer Guide](documentation/development.md)
+### Shell completions
 
----
+The Arch package and `make install-user` install them. Otherwise:
 
-## 🌍 Localization
+```sh
+mkdir -p ~/.local/share/bash-completion/completions ~/.config/fish/completions ~/.zfunc
+appimagemanager completions bash > ~/.local/share/bash-completion/completions/appimagemanager
+appimagemanager completions fish > ~/.config/fish/completions/appimagemanager.fish
+appimagemanager completions zsh  > ~/.zfunc/_appimagemanager   # any directory in $fpath
+```
 
-AppImage Manager supports multiple languages. Currently available:
+Zsh does not search `~/.local`. After `make install-user`, add
+`fpath+=(~/.local/share/zsh/site-functions)` before `compinit` in `~/.zshrc`.
 
-- English (en)
-- Turkish (tr)
+## Files
 
-To contribute a new translation, see the [Localization Guide](documentation/localization.md).
+| Path | Content |
+| --- | --- |
+| `~/.config/appimage-manager/settings.toml` | Preferences |
+| `~/.local/share/appimage-manager/apps.db` | Installed apps and their launch settings (SQLite, WAL mode) |
+| `~/.local/share/appimage-manager/.aim.lock` | Lets only one process change apps at a time |
+| `~/.local/share/appimage-manager/sandboxes/<slug>/` | Home folder of a sandboxed app |
+| `~/.cache/appimage-manager/logs/<slug>.log` | Error output of an app's last start |
+| `~/.local/share/applications/appimagemanager-<slug>.desktop` | Menu entry |
 
----
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` are respected.
 
-## 👨‍💻 Development
+## Limits
 
-Interested in contributing to AppImage Manager? Check out the [Developer Guide](documentation/development.md) for information on:
+- Updates come from GitHub Releases only, and always as a full download. zsync deltas are not used.
+- Type 1 AppImages (the old ISO 9660 format) can be installed in the `library` and `register`
+  modes, but not unpacked. Their name is taken from the file name, and they get a generic icon.
+- Signatures embedded in AppImages are not verified.
+- The interface is available in English and Turkish.
 
-- Setting up a development environment
-- Project structure
-- Building the application
-- Contribution guidelines
+## Coming from version 1
 
----
+Version 2 is a rewrite in Rust. On first start it imports `installed.json` and `settings.json` from
+`~/.config/appimage-manager/` and keeps the originals as `*.json.v1.bak`. Your apps stay where they
+are. The Python code is available under the
+[`v1.0.4`](https://github.com/tunjayoff/appimagemanager/tree/v1.0.4) tag.
 
-## 📜 License
+## Contributing
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and translate.
+[CHANGELOG.md](CHANGELOG.md) lists the changes of each release. Report security problems as described
+in [SECURITY.md](SECURITY.md).
 
----
+## Türkçe
 
-## 👤 Author
+`appimagemanager`, AppImage dosyalarını kurar, uygulama menüsüne ekler, günceller ve kaldırır. Hem
+pencereden hem komut satırından kullanılır.
 
-- **Tuncay EŞSİZ** - [@tunjayoff](https://github.com/tunjayoff)
-- Email: tuncayessiz9@gmail.com
+Arch Linux'ta `yay -S appimagemanager` ile, Debian 13 ve Ubuntu 24.04 ya da üstünde
+[sürümler sayfasındaki](https://github.com/tunjayoff/appimagemanager/releases) `.deb` dosyasıyla
+kurabilirsiniz. Kaynaktan kurmak için depoyu indirip `make install-user` çalıştırın; program
+`~/.local` altına kurulur.
 
----
+```sh
+appimagemanager                              # pencereyi açar
+appimagemanager install Uygulama.AppImage    # kurar, kuruluysa yeni sürüme geçirir
+appimagemanager list                         # kurulu uygulamalar
+appimagemanager update --check-only          # yeni sürümlere bakar, kurmaz
+appimagemanager remove uygulama              # kaldırır
+```
 
-## 🇹🇷 Türkçe
+Dosyanın adı, simgesi ve sürümü AppImage çalıştırılmadan okunur. Uygulamalar isteğe bağlı olarak
+Bubblewrap ile yalıtılabilir. D-Bus oturum veri yolu açık kaldığı için bu yalıtım kötü amaçlı
+yazılıma karşı yeterli değildir.
 
-AppImage Manager, Linux sistemlerinde AppImage uygulamalarını yönetmek için güçlü ve kullanıcı dostu bir çözümdür. Arch Linux, Debian/Ubuntu ve diğer Linux dağıtımlarıyla uyumludur.
+Arayüz sistem dilini izler, Tercihler'den değiştirilebilir. Sürüm 1'deki uygulama listeniz ilk
+açılışta aktarılır. Hataları Türkçe de bildirebilirsiniz:
+[Issues](https://github.com/tunjayoff/appimagemanager/issues).
 
-### Özellikler
+## License
 
-- Kolay kurulum (kullanıcı seviyesi, sistem geneli, özel konum)
-- Tek sudo istemi ile sistem genelinde kurulum
-- Merkezi uygulama yönetimi
-- Masaüstü entegrasyonu
-- Açık ve koyu tema desteği
-- Türkçe ve İngilizce dil desteği
-
-Ayrıntılı bilgi için [belgeler klasörüne](documentation/index.md) bakabilirsiniz. 
+[MIT](LICENSE)

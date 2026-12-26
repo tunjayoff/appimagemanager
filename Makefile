@@ -1,44 +1,59 @@
-.PHONY: install dev clean build run
+.PHONY: build build-cli completions run test lint fmt install-user uninstall-user clean
 
-# Default target
-all: install
+PREFIX ?= $(HOME)/.local
 
-# Install from source
-install:
-	pip install -e .
-
-# Set up development environment
-dev:
-	pip install -e ".[dev]"
-	pip install -r requirements.txt
-
-# Run the application
-run:
-	python -m appimagemanager
-
-# Build DEB package using the provided script
 build:
-	chmod +x build_and_install.sh
-	./build_and_install.sh
+	cargo build --release -p aim-app
 
-# Clean up build artifacts
+build-cli:
+	cargo build --release -p aim-app --no-default-features
+
+completions: build
+	mkdir -p target/completions
+	target/release/appimagemanager completions bash > target/completions/appimagemanager
+	target/release/appimagemanager completions zsh > target/completions/_appimagemanager
+	target/release/appimagemanager completions fish > target/completions/appimagemanager.fish
+
+run:
+	cargo run -p aim-app
+
+test:
+	cargo test --workspace
+
+lint:
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy -p aim-app --no-default-features -- -D warnings
+
+fmt:
+	cargo fmt --all
+
+install-user: build completions
+	install -Dm755 target/release/appimagemanager $(PREFIX)/bin/appimagemanager
+	install -Dm755 target/release/appimagemanager-helper $(PREFIX)/lib/appimagemanager/appimagemanager-helper
+	install -Dm644 data/io.github.tunjayoff.AppImageManager.desktop $(PREFIX)/share/applications/io.github.tunjayoff.AppImageManager.desktop
+	install -Dm644 data/io.github.tunjayoff.AppImageManager.metainfo.xml $(PREFIX)/share/metainfo/io.github.tunjayoff.AppImageManager.metainfo.xml
+	install -Dm644 data/icons/hicolor/256x256/apps/io.github.tunjayoff.AppImageManager.png $(PREFIX)/share/icons/hicolor/256x256/apps/io.github.tunjayoff.AppImageManager.png
+	install -Dm644 data/icons/hicolor/scalable/apps/io.github.tunjayoff.AppImageManager.svg $(PREFIX)/share/icons/hicolor/scalable/apps/io.github.tunjayoff.AppImageManager.svg
+	install -Dm644 target/completions/appimagemanager $(PREFIX)/share/bash-completion/completions/appimagemanager
+	install -Dm644 target/completions/_appimagemanager $(PREFIX)/share/zsh/site-functions/_appimagemanager
+	install -Dm644 target/completions/appimagemanager.fish $(PREFIX)/share/fish/vendor_completions.d/appimagemanager.fish
+	-update-desktop-database $(PREFIX)/share/applications
+	-gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor
+
+uninstall-user:
+	rm -f $(PREFIX)/bin/appimagemanager
+	rm -f $(PREFIX)/lib/appimagemanager/appimagemanager-helper
+	-rmdir $(PREFIX)/lib/appimagemanager
+	rm -f $(PREFIX)/share/applications/io.github.tunjayoff.AppImageManager.desktop
+	rm -f $(PREFIX)/share/metainfo/io.github.tunjayoff.AppImageManager.metainfo.xml
+	rm -f $(PREFIX)/share/icons/hicolor/256x256/apps/io.github.tunjayoff.AppImageManager.png
+	rm -f $(PREFIX)/share/icons/hicolor/scalable/apps/io.github.tunjayoff.AppImageManager.svg
+	rm -f $(PREFIX)/share/bash-completion/completions/appimagemanager
+	rm -f $(PREFIX)/share/zsh/site-functions/_appimagemanager
+	rm -f $(PREFIX)/share/fish/vendor_completions.d/appimagemanager.fish
+	-update-desktop-database $(PREFIX)/share/applications
+	-gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor
+
 clean:
-	rm -rf build/ dist/ *.egg-info/ deb_pkg/ *.deb
-	find . -type d -name "__pycache__" -exec rm -rf {} +
-	find . -type f -name "*.pyc" -delete
-	find . -type f -name "*.pyo" -delete
-	find . -type f -name "*.pyd" -delete
-
-# Build distribution packages
-dist:
-	python -m build
-
-# Help text
-help:
-	@echo "Available targets:"
-	@echo "  make install  - Install the package"
-	@echo "  make dev      - Set up development environment"
-	@echo "  make run      - Run the application"
-	@echo "  make build    - Build the DEB package"
-	@echo "  make clean    - Clean up build artifacts"
-	@echo "  make dist     - Build distribution packages" 
+	cargo clean

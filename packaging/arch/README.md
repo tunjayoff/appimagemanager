@@ -1,44 +1,21 @@
-# AUR Package: appimagemanager
+# Arch Linux package
 
-**AUR Page:** https://aur.archlinux.org/packages/appimagemanager
+Build and install the version named in `PKGBUILD`:
 
-## Installation
-
-```bash
-# Using yay
-yay -S appimagemanager
-
-# Using paru
-paru -S appimagemanager
-
-# Manual installation
-git clone https://aur.archlinux.org/appimagemanager.git
-cd appimagemanager
+```sh
+cd packaging/arch
 makepkg -si
 ```
 
-## Maintainer Notes
+`makepkg` downloads the tagged release from GitHub, not your working copy. It fails until that tag
+exists.
 
-### Updating the Package
+## Releasing to the AUR
 
-1. Update `pkgver` in PKGBUILD
-2. Generate new checksums:
-   ```bash
-   updpkgsums
-   ```
-3. Regenerate .SRCINFO:
-   ```bash
-   makepkg --printsrcinfo > .SRCINFO
-   ```
-4. Commit and push:
-   ```bash
-   git add PKGBUILD .SRCINFO
-   git commit -m "Update to version X.Y.Z"
-   git push
-   ```
+1. Push the tag, for example `v2.0.0`.
+2. Set `pkgver` in `PKGBUILD` and reset `pkgrel` to 1.
+3. Run `updpkgsums`. It replaces `SKIP` in `sha256sums` with the checksum of the release archive.
+4. Run `makepkg --printsrcinfo > .SRCINFO`.
+5. Build once with `makepkg -s`, then commit `PKGBUILD` and `.SRCINFO` to the AUR repository.
 
-### Testing the Build
-
-```bash
-makepkg -si
-```
+CI builds the package from the current commit and fails if `.SRCINFO` does not match `PKGBUILD`.

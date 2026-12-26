@@ -1,0 +1,25 @@
+[package]
+name = "aim-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GTK4 + Libadwaita GUI for AppImage Manager"
+
+[lints]
+workspace = true
+
+[dependencies]
+aim-core.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

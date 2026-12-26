@@ -1,4 +1,0 @@
-PyQt6>=6.5
-packaging>=23.0
-setuptools>=61.0
-wheel>=0.40.0 

@@ -1,0 +1,714 @@
+use aim_core::appimage::inspect_appimage;
+use aim_core::integration::launcher::launch_app;
+use aim_core::model::{
+    APP_VERSION, AppRecord, InstallMode, LeftoverItem, LeftoverKind, UpdateStatus,
+};
+use aim_core::ops::{
+    InstallOptions, check_app_health, check_app_update, download_update_asset, install_appimage,
+    remove_leftovers, remove_stale_downloads, scan_maintenance, uninstall_app,
+};
+use aim_core::privilege::execute_manifest_as_root;
+use aim_core::{
+    AimError, AppPaths, Database, Result, collect_diagnostics, i18n, load_settings,
+    migrate_v1_if_present, set_wait_handler,
+};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+use std::fmt;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use tracing::info;
+
+const BIN_NAME: &str = "appimagemanager";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = BIN_NAME,
+    version = APP_VERSION,
+    about = "Install, update, and remove AppImages on Linux",
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    /// Optional .AppImage file(s) to open directly in the GUI installer (supports desktop %F).
+    #[arg(value_name = "APPIMAGE_FILE")]
+    files: Vec<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliInstallMode {
+    Library,
+    Extract,
+    System,
+    Custom,
+    Register,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Install or upgrade one or more .AppImage files.
+    Install {
+        /// Path(s) to .AppImage files.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Installation mode.
+        #[arg(short, long, value_enum, default_value_t = CliInstallMode::Library)]
+        mode: CliInstallMode,
+        /// Target directory when --mode custom is selected.
+        #[arg(short, long)]
+        dir: Option<PathBuf>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all managed applications.
+    List {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Verify that files, symlinks, and desktop entries exist on disk.
+        #[arg(long)]
+        check_health: bool,
+    },
+    /// Inspect an .AppImage file safely (without executing it) or show details for a managed app.
+    Info {
+        /// Path to an .AppImage file, or slug/name/UUID of a managed app.
+        target: String,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch a managed application using its configured launch profile.
+    Run {
+        /// Slug, name, or UUID of the managed app.
+        app: String,
+        /// Extra arguments passed through to the application.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Uninstall a managed application cleanly.
+    Remove {
+        /// Slug, name, or UUID of the managed app.
+        app: String,
+        /// Also remove matching user configuration/cache directories.
+        #[arg(long)]
+        purge_data: bool,
+    },
+    /// Check for and optionally apply updates via GitHub Releases / embedded .upd_info.
+    Update {
+        /// Specific app slug/name/UUID (omit or pass --all to check all apps).
+        app: Option<String>,
+        /// Check all managed applications.
+        #[arg(long)]
+        all: bool,
+        /// Only check and report available updates without downloading.
+        #[arg(long)]
+        check_only: bool,
+        /// Apply the update even if the app was renamed in the new version.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Scan for orphaned .desktop files, untracked installations and leftover sandbox data.
+    Scan {
+        /// Remove leftovers that AppImage Manager is certain it created for you.
+        #[arg(long)]
+        clean: bool,
+        /// With --clean, also remove files of unknown origin and the sandbox data of removed apps.
+        #[arg(long, requires = "clean")]
+        include_unmarked: bool,
+        /// With --clean, also remove system-wide items, which may belong to another user.
+        #[arg(long, requires = "clean")]
+        include_system: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print system environment diagnostics (FUSE, bwrap, pkexec, session).
+    Diagnostics {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a shell completion script to standard output.
+    Completions {
+        /// Shell to generate the script for.
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+    /// Internal privileged helper invoked via PolicyKit (`pkexec`).
+    #[command(name = "__privileged-exec", hide = true)]
+    PrivilegedExec {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    // Handle hidden privileged helper immediately without touching user config/DB.
+    if let Some(Commands::PrivilegedExec { manifest }) = cli.command {
+        return match execute_manifest_as_root(&manifest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("privileged-exec error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // Packages generate completions at build time, where there is no user state to touch either.
+    if let Some(Commands::Completions { shell }) = cli.command {
+        return report(print_completions(shell));
+    }
+
+    init_logging(cli.command.is_none());
+
+    let Some(command) = cli.command else {
+        // A mistyped subcommand is parsed as a file name; never answer it with a window.
+        if let Some(bogus) = cli.files.iter().find(|path| !path.is_file()) {
+            print_error(format_args!(
+                "Unknown command or file not found: '{}'. Run with --help for usage.",
+                bogus.display()
+            ));
+            return ExitCode::from(2);
+        }
+        return run_gui(&cli.files);
+    };
+    report(run_cli(command))
+}
+
+fn report(result: Result<ExitCode>) -> ExitCode {
+    result.unwrap_or_else(|e| {
+        print_error(format_args!("Error: {e}"));
+        ExitCode::FAILURE
+    })
+}
+
+fn init_logging(is_gui: bool) {
+    let default_level = if is_gui { "info" } else { "warn" };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
+    // `with_ansi` replaces the default check of NO_COLOR, so both are checked here.
+    let use_color =
+        io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_ansi(use_color)
+        // Standard output carries command results, possibly as JSON.
+        .with_writer(io::stderr)
+        .try_init();
+}
+
+/// Like `println!`, but a closed pipe (`appimagemanager list | head -1`) is not an error.
+macro_rules! outln {
+    ($($arg:tt)*) => { print_line(format_args!($($arg)*))? };
+}
+
+fn print_line(line: fmt::Arguments<'_>) -> Result<()> {
+    ignore_closed_pipe(writeln!(io::stdout(), "{line}"))
+}
+
+fn ignore_closed_pipe(written: io::Result<()>) -> Result<()> {
+    match written {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+fn print_completions(shell: CompletionShell) -> Result<ExitCode> {
+    let generator = match shell {
+        CompletionShell::Bash => clap_complete::Shell::Bash,
+        CompletionShell::Zsh => clap_complete::Shell::Zsh,
+        CompletionShell::Fish => clap_complete::Shell::Fish,
+    };
+    // The generators also list hidden subcommands, so the internal ones are left out by hand.
+    let cli = Cli::command();
+    let mut command = clap::Command::new(BIN_NAME)
+        .version(APP_VERSION)
+        .args(cli.get_arguments())
+        .subcommands(cli.get_subcommands().filter(|cmd| !cmd.is_hide_set()));
+    // Generating straight to standard output would panic when the pipe is closed.
+    let mut script = Vec::new();
+    clap_complete::generate(generator, &mut command, BIN_NAME, &mut script);
+    let mut stdout = io::stdout().lock();
+    ignore_closed_pipe(stdout.write_all(&script).and_then(|()| stdout.flush()))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_error(line: fmt::Arguments<'_>) {
+    // There is nowhere left to report a failure to write to stderr.
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    let json =
+        serde_json::to_string_pretty(value).map_err(|e| AimError::Serialization(e.to_string()))?;
+    print_line(format_args!("{json}"))
+}
+
+/// Serializes `value` as a JSON object with additional fields.
+fn json_with_fields(
+    value: &impl Serialize,
+    fields: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
+) -> Result<serde_json::Value> {
+    let mut json =
+        serde_json::to_value(value).map_err(|e| AimError::Serialization(e.to_string()))?;
+    if let Some(object) = json.as_object_mut() {
+        object.extend(fields.into_iter().map(|(k, v)| (k.to_owned(), v)));
+    }
+    Ok(json)
+}
+
+#[cfg(feature = "gui")]
+fn run_gui(initial_files: &[PathBuf]) -> ExitCode {
+    aim_gui::run(initial_files)
+}
+
+#[cfg(not(feature = "gui"))]
+fn run_gui(_initial_files: &[PathBuf]) -> ExitCode {
+    eprintln!(
+        "AppImage Manager was built without GUI support (CLI-only). Run with --help for subcommands."
+    );
+    ExitCode::FAILURE
+}
+
+fn run_cli(cmd: Commands) -> Result<ExitCode> {
+    set_wait_handler(|notice| print_error(format_args!("{notice}")));
+    let paths = AppPaths::resolve()?;
+    paths.ensure_base_dirs()?;
+    let db = Database::open(&paths.database_file)?;
+    let _ = migrate_v1_if_present(&paths, &db)?;
+    let settings = load_settings(&paths.settings_file)?;
+    i18n::set_language_from_setting(&settings.language);
+
+    match cmd {
+        Commands::Install {
+            files,
+            mode,
+            dir,
+            json,
+        } => {
+            let options = InstallOptions {
+                enable_default_sandbox: settings.default_sandbox,
+                ..InstallOptions::new(resolve_install_mode(mode, dir)?)
+            };
+            return install_files(&paths, &db, &files, &options, json);
+        }
+        Commands::List { json, check_health } => list_apps(&db, json, check_health)?,
+        Commands::Info { target, json } => {
+            let path = PathBuf::from(&target);
+            if path.is_file() {
+                show_file_info(&path, json)?;
+            } else {
+                show_app_info(&find_app(&db, &target)?, json)?;
+            }
+        }
+        Commands::Run { app, args } => launch_app(&find_app(&db, &app)?, &paths, &args)?,
+        Commands::Remove { app, purge_data } => {
+            let record = find_app(&db, &app)?;
+            let res = uninstall_app(&paths, &db, &record, purge_data)?;
+            outln!("Removed '{}'", record.name);
+            for path in res.removed_user_data {
+                outln!("Purged {}", path.display());
+            }
+        }
+        Commands::Update {
+            app,
+            all,
+            check_only,
+            force,
+        } => {
+            remove_stale_downloads(&paths);
+            let targets = match app.filter(|_| !all) {
+                Some(query) => vec![find_app(&db, &query)?],
+                None => db.list_apps()?,
+            };
+            return update_apps(&paths, &db, &targets, check_only, force);
+        }
+        Commands::Scan {
+            clean,
+            include_unmarked,
+            include_system,
+            json,
+        } => {
+            let items = scan_maintenance(&paths, &db)?;
+            if !clean {
+                if json {
+                    print_json(&items)?;
+                } else {
+                    print_leftovers(&items)?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !json {
+                print_leftovers(&items)?;
+            }
+            let cleanup = clean_leftovers(&paths, &db, items, include_unmarked, include_system)?;
+            if json {
+                print_json(&cleanup)?;
+            } else if !cleanup.found.is_empty() {
+                outln!("Removed {} item(s).", cleanup.removed_count);
+                if cleanup.skipped_count > 0 {
+                    outln!(
+                        "Kept {} item(s) of uncertain origin or with app data. See --include-unmarked and --include-system.",
+                        cleanup.skipped_count
+                    );
+                }
+            }
+            return Ok(exit_code(cleanup.failed()));
+        }
+        Commands::Diagnostics { json } => {
+            let diag = collect_diagnostics();
+            if json {
+                print_json(&diag)?;
+            } else {
+                outln!("OS:      {}", diag.os_pretty_name);
+                outln!("Kernel:  {} ({})", diag.kernel, diag.arch);
+                outln!("Session: {} ({})", diag.session_type, diag.desktop_env);
+                outln!("FUSE2:   {} | FUSE3: {}", diag.has_fuse2, diag.has_fuse3);
+                outln!("bwrap:   {} | pkexec: {}", diag.has_bwrap, diag.has_pkexec);
+            }
+        }
+        // Handled in `main` before any user state is touched.
+        Commands::Completions { .. } | Commands::PrivilegedExec { .. } => {}
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn find_app(db: &Database, query: &str) -> Result<AppRecord> {
+    db.find_by_query(query)?
+        .ok_or_else(|| AimError::NotFound(query.to_owned()))
+}
+
+fn resolve_install_mode(mode: CliInstallMode, dir: Option<PathBuf>) -> Result<InstallMode> {
+    Ok(match mode {
+        CliInstallMode::Library => InstallMode::Library,
+        CliInstallMode::Extract => InstallMode::ExtractUser,
+        CliInstallMode::System => InstallMode::ExtractSystem,
+        CliInstallMode::Register => InstallMode::RegisterInPlace,
+        CliInstallMode::Custom => InstallMode::Custom {
+            dir: dir.ok_or_else(|| {
+                AimError::Operation("--dir <PATH> is required when using --mode custom".into())
+            })?,
+        },
+    })
+}
+
+/// Installs every file, even after one of them fails.
+fn install_files(
+    paths: &AppPaths,
+    db: &Database,
+    files: &[PathBuf],
+    options: &InstallOptions,
+    json: bool,
+) -> Result<ExitCode> {
+    let mut report = Vec::new();
+    let mut failures = 0usize;
+    for file in files {
+        let result = install_appimage(paths, db, file, options, |ev| {
+            info!("[{:>3.0}%] {}", ev.fraction * 100.0, ev.message);
+        });
+        let source = ("source_file", file.to_string_lossy().into());
+        match result {
+            Ok(res) => {
+                let (status, verb) = if res.was_upgrade {
+                    ("upgraded", "Upgraded")
+                } else {
+                    ("installed", "Installed")
+                };
+                if json {
+                    let fields = [("status", status.into()), source];
+                    report.push(json_with_fields(&res.record, fields)?);
+                } else {
+                    outln!(
+                        "{verb} {} v{} [{}] -> {}",
+                        res.record.name,
+                        res.record.version,
+                        res.record.install_mode,
+                        res.record.install_path.display()
+                    );
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                print_error(format_args!("Failed to install {}: {e}", file.display()));
+                if json {
+                    let fields = [
+                        ("status", "failed".into()),
+                        source,
+                        ("error", e.to_string().into()),
+                    ];
+                    report.push(json_with_fields(&serde_json::Map::new(), fields)?);
+                }
+            }
+        }
+    }
+    if json {
+        print_json(&report)?;
+    } else if files.len() > 1 {
+        outln!("{} installed, {failures} failed", files.len() - failures);
+    }
+    Ok(exit_code(failures))
+}
+
+fn exit_code(failures: usize) -> ExitCode {
+    if failures == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn list_apps(db: &Database, json: bool, check_health: bool) -> Result<()> {
+    let apps = db.list_apps()?;
+    if json {
+        if !check_health {
+            return print_json(&apps);
+        }
+        let mut entries = Vec::new();
+        for app in &apps {
+            let health = serde_json::to_value(check_app_health(app))
+                .map_err(|e| AimError::Serialization(e.to_string()))?;
+            entries.push(json_with_fields(app, [("health", health)])?);
+        }
+        return print_json(&entries);
+    }
+    if apps.is_empty() {
+        return print_line(format_args!("No managed AppImages."));
+    }
+    outln!(
+        "{:<24} {:<14} {:<16} {:<10} PATH",
+        "SLUG",
+        "VERSION",
+        "MODE",
+        "STATUS"
+    );
+    for app in apps {
+        let status = if !check_health {
+            "-"
+        } else if check_app_health(&app).is_ok() {
+            "OK"
+        } else {
+            "MISSING"
+        };
+        outln!(
+            "{:<24} {:<14} {:<16} {:<10} {}",
+            app.slug,
+            app.version,
+            app.install_mode.as_key(),
+            status,
+            app.install_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn show_file_info(path: &Path, json: bool) -> Result<()> {
+    let meta = inspect_appimage(path)?;
+    if json {
+        return print_json(&serde_json::json!({
+            "name": meta.name,
+            "slug": meta.slug,
+            "version": meta.version,
+            "comment": meta.comment,
+            "format": meta.format,
+            "file_size": meta.file_size,
+            "sha256": meta.sha256,
+            "icons_found": meta.icons.len(),
+            "update_info": meta.update_info,
+            "qt5_needs_xcb_fallback": meta.qt5_needs_xcb_fallback,
+        }));
+    }
+    outln!("Name:        {}", meta.name);
+    outln!("Slug:        {}", meta.slug);
+    outln!(
+        "Version:     {}",
+        meta.version.as_deref().unwrap_or("unknown")
+    );
+    outln!("Format:      {:?}", meta.format);
+    outln!("Size:        {} bytes", meta.file_size);
+    outln!("SHA-256:     {}", meta.sha256);
+    outln!("Icons:       {} embedded", meta.icons.len());
+    outln!("Qt5 XCB:     {}", meta.qt5_needs_xcb_fallback);
+    if let Some(upd) = meta.update_info {
+        outln!("Update Info: {upd}");
+    }
+    Ok(())
+}
+
+fn show_app_info(app: &AppRecord, json: bool) -> Result<()> {
+    if json {
+        return print_json(app);
+    }
+    let health = if check_app_health(app).is_ok() {
+        "OK"
+    } else {
+        "Missing files"
+    };
+    outln!("ID:          {}", app.id);
+    outln!("Name:        {}", app.name);
+    outln!("Slug:        {}", app.slug);
+    outln!("Version:     {}", app.version);
+    outln!("Mode:        {}", app.install_mode);
+    outln!("Health:      {health}");
+    outln!("InstallPath: {}", app.install_path.display());
+    if let Some(desk) = &app.desktop_file {
+        outln!("DesktopFile: {}", desk.display());
+    }
+    if let Some(sha) = &app.source_sha256 {
+        outln!("SHA-256:     {sha}");
+    }
+    outln!("Sandbox:     {}", app.launch_profile.sandbox.enabled);
+    Ok(())
+}
+
+/// Checks every app and applies the available updates, even after one of them fails.
+fn update_apps(
+    paths: &AppPaths,
+    db: &Database,
+    apps: &[AppRecord],
+    check_only: bool,
+    force: bool,
+) -> Result<ExitCode> {
+    let rt = tokio::runtime::Runtime::new()?;
+    let mut failures = 0usize;
+    for app in apps {
+        let candidate = match rt.block_on(check_app_update(app)) {
+            Ok(UpdateStatus::NoSource) => {
+                outln!("No update source: {}", app.name);
+                continue;
+            }
+            Ok(UpdateStatus::UpToDate) => {
+                outln!("Up to date: {} {}", app.name, app.version);
+                continue;
+            }
+            Ok(UpdateStatus::Available(candidate)) => candidate,
+            Err(e) => {
+                failures += 1;
+                print_error(format_args!("Update check failed for {}: {e}", app.name));
+                continue;
+            }
+        };
+        outln!(
+            "Update available: {} {} -> {} ({})",
+            candidate.app_name,
+            candidate.current_version,
+            candidate.latest_version,
+            candidate.asset_name
+        );
+        if check_only {
+            continue;
+        }
+
+        let options = InstallOptions {
+            force_target: force,
+            ..InstallOptions::for_upgrade(app)
+        };
+        let result = rt
+            .block_on(download_update_asset(
+                &candidate,
+                &paths.downloads_dir(),
+                |_| {},
+            ))
+            .and_then(|file| {
+                let result = install_appimage(paths, db, &file, &options, |_| {});
+                let _ = std::fs::remove_file(&file);
+                result
+            });
+        match result {
+            Ok(res) => outln!("Updated {} to v{}", res.record.name, res.record.version),
+            Err(e) => {
+                failures += 1;
+                print_error(format_args!("Update failed for {}: {e}", app.name));
+                if matches!(e, AimError::AppMismatch { .. }) {
+                    print_error(format_args!(
+                        "If the app was renamed, run: appimagemanager update {} --force",
+                        app.slug
+                    ));
+                }
+            }
+        }
+    }
+    Ok(exit_code(failures))
+}
+
+fn print_leftovers(items: &[LeftoverItem]) -> Result<()> {
+    if items.is_empty() {
+        return print_line(format_args!("No leftovers or orphaned files found."));
+    }
+    for item in items {
+        let note = if item.may_belong_to_other_user {
+            " [system-wide, may belong to another user]"
+        } else {
+            ""
+        };
+        outln!(
+            "[{:?}] {} ({}){note}",
+            item.kind,
+            item.label,
+            item.path.display()
+        );
+    }
+    Ok(())
+}
+
+/// What `scan --clean` did; the output of `scan --clean --json`.
+#[derive(Debug, Serialize)]
+struct CleanupReport {
+    found: Vec<LeftoverItem>,
+    removed_count: usize,
+    /// Items that need an explicit `--include-…` option.
+    skipped_count: usize,
+}
+
+impl CleanupReport {
+    /// Items that were selected but could not be removed.
+    fn failed(&self) -> usize {
+        self.found
+            .len()
+            .saturating_sub(self.removed_count + self.skipped_count)
+    }
+}
+
+/// Removes the certain leftovers, plus the uncertain ones that the user opted into.
+fn clean_leftovers(
+    paths: &AppPaths,
+    db: &Database,
+    found: Vec<LeftoverItem>,
+    include_unmarked: bool,
+    include_system: bool,
+) -> Result<CleanupReport> {
+    let selected: Vec<LeftoverItem> = found
+        .iter()
+        .filter(|item| {
+            let known_origin = matches!(
+                item.kind,
+                LeftoverKind::MarkedInstallDir | LeftoverKind::OrphanDesktopFile
+            );
+            (known_origin || include_unmarked) && (!item.may_belong_to_other_user || include_system)
+        })
+        .cloned()
+        .collect();
+    let removed_count = if selected.is_empty() {
+        0
+    } else {
+        remove_leftovers(paths, db, &selected)?
+    };
+    Ok(CleanupReport {
+        removed_count,
+        skipped_count: found.len() - selected.len(),
+        found,
+    })
+}
