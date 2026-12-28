@@ -190,13 +190,15 @@ impl ProfileDraft {
     }
 
     /// Applies an edit. Returns what to redraw and how to undo it, if it destroyed something.
+    ///
+    /// `defaults` is the profile that a reset leads to.
     pub fn apply(
         &mut self,
         edit: ProfileEdit,
-        sandbox_by_default: bool,
+        defaults: &LaunchProfile,
     ) -> (DraftChange, Option<UndoEdit>) {
         let before = self.values.clone();
-        let (change, undo) = self.edit(edit, sandbox_by_default);
+        let (change, undo) = self.edit(edit, defaults);
         if self.values == before {
             return (change, None);
         }
@@ -207,7 +209,7 @@ impl ProfileDraft {
     fn edit(
         &mut self,
         edit: ProfileEdit,
-        sandbox_by_default: bool,
+        defaults: &LaunchProfile,
     ) -> (DraftChange, Option<UndoEdit>) {
         let change = match edit {
             ProfileEdit::Args(text) => {
@@ -299,9 +301,7 @@ impl ProfileDraft {
             }
             ProfileEdit::Reset => {
                 let undo = UndoEdit::All(Box::new(self.values.clone()));
-                let mut defaults = LaunchProfile::default();
-                defaults.sandbox.enabled = sandbox_by_default;
-                self.load_profile(&defaults);
+                self.load_profile(defaults);
                 return (DraftChange::All, Some(undo));
             }
         };

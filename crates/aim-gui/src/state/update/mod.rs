@@ -197,7 +197,7 @@ impl Model {
             }
             Msg::ShowDetails { heading, body } => out.change(Change::ShowDetails { heading, body }),
             Msg::CloseRequested => self.close_requested(out),
-            Msg::CloseConfirmed => self.begin_close(out),
+            Msg::CloseConfirmed => self.close_confirmed(out),
         }
     }
 }

@@ -1,4 +1,5 @@
 use super::{icon_button, wrapped_label};
+use crate::state::error_text::ErrorText;
 use crate::state::msg::{Msg, Tx};
 use aim_core::i18n::t;
 use gtk4::pango;
@@ -55,11 +56,13 @@ impl CommandPreview {
         }
     }
 
-    pub fn sync(&self, preview: &Result<String, String>) {
+    pub fn sync(&self, preview: &Result<String, ErrorText>) {
         let (text, valid) = match preview {
             Ok(command) => (command, true),
-            Err(reason) => (reason, false),
+            Err(reason) => (&reason.message, false),
         };
+        let details = preview.as_ref().err().map(ToString::to_string);
+        self.text.set_tooltip_text(details.as_deref());
         self.text.set_text(text);
         self.text
             .set_attributes(valid.then(|| unbroken_flags(text)).as_ref());

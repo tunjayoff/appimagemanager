@@ -8,15 +8,13 @@ use super::msg::{
 };
 use crate::runtime::tokio_runtime;
 use aim_core::appimage::inspect_appimage;
-use aim_core::integration::desktop::update_desktop_exec_in_place;
 use aim_core::integration::launcher::launch_app;
-use aim_core::model::{
-    AppHealth, AppRecord, LaunchProfile, LeftoverItem, ProgressEvent, ProgressStage, Settings,
-};
+use aim_core::model::{AppHealth, AppRecord, LeftoverItem, ProgressEvent, ProgressStage, Settings};
 use aim_core::ops::{
     InstallOptions, InstallResult, check_app_health, check_app_update, disk_usage,
     download_update_asset, find_user_data_leftovers, install_appimage, remove_leftovers,
-    remove_stale_downloads, scan_maintenance, start_folder_watcher, uninstall_app,
+    remove_stale_downloads, save_launch_profile, scan_maintenance, start_folder_watcher,
+    uninstall_app,
 };
 use aim_core::paths::is_appimage_filename;
 use aim_core::{AimError, AppPaths, Database, collect_diagnostics, save_settings};
@@ -159,7 +157,9 @@ impl EffectRunner {
                 repo,
             } => self.blocking(
                 move |paths| {
-                    let result = save_profile(paths, app, *profile, repo)
+                    // Changes the menu entry, the launcher and the database together or not at all.
+                    let result = Database::open(&paths.database_file)
+                        .and_then(|db| save_launch_profile(paths, &db, app, *profile, repo))
                         .map(Box::new)
                         .map_err(ErrorText::from);
                     Msg::ProfileSaved { app, rev, result }
@@ -475,37 +475,6 @@ fn installed(result: aim_core::Result<InstallResult>) -> JobOutcome {
     JobOutcome::Installed(result.map(Box::new).map_err(ErrorText::from))
 }
 
-/// Updates only the profile, because an update may have changed the rest of the record.
-fn save_profile(
-    paths: &AppPaths,
-    id: Uuid,
-    profile: LaunchProfile,
-    repo: Option<String>,
-) -> aim_core::Result<AppRecord> {
-    let db = Database::open(&paths.database_file)?;
-    let mut record = db
-        .get_by_id(id)?
-        .ok_or_else(|| AimError::NotFound(id.to_string()))?;
-    let exec_changed = record.launch_profile != profile;
-    record.launch_profile = profile;
-    record.custom_update_repo = repo;
-    db.upsert_app(&record)?;
-
-    // The menu entry has to follow, or it would e.g. keep starting the app without its sandbox.
-    // System-wide entries are shared by all users and stay as they are.
-    if exec_changed
-        && !record.install_mode.requires_root()
-        && let Some(entry) = record.desktop_file.as_deref().filter(|path| path.is_file())
-    {
-        let target = record
-            .bin_symlink
-            .as_deref()
-            .unwrap_or(&record.executable_path);
-        update_desktop_exec_in_place(entry, &record.slug, target, &record.launch_profile)?;
-    }
-    Ok(record)
-}
-
 /// Removes `items` and then checks what is really gone, because a cancelled password prompt
 /// fails the whole call although the user's own files were already deleted.
 fn remove_and_verify(paths: &AppPaths, items: &[LeftoverItem]) -> RemovalReport {
@@ -769,5 +738,117 @@ mod tests {
         discard_renamed(&other);
         discard_all_renamed(dir.path());
         assert!(other.exists() && !kept[1].exists());
+    }
+
+    /// The program that the menu entry starts, with its arguments.
+    fn menu_command(app: &AppRecord) -> String {
+        let entry = app.desktop_file.as_deref().map(std::fs::read_to_string);
+        let entry = entry.and_then(Result::ok).unwrap_or_default();
+        let exec = entry.lines().find_map(|line| line.strip_prefix("Exec="));
+        exec.unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn a_profile_is_saved_everywhere_or_nowhere() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let paths = test_paths(dir.path());
+        let (mut runner, messages) = runner(&paths);
+        let image = dir.path().join("Painter.AppImage");
+        write_type1_appimage(&image, 1);
+        let options = InstallOptions::new(aim_core::model::InstallMode::Library);
+        let app = install(&paths, &image, &options, |_| {})
+            .unwrap_or_else(|e| panic!("install: {e}"))
+            .record;
+        let launcher = app.bin_symlink.clone().unwrap_or_default();
+        let is_link = || launcher.symlink_metadata().is_ok_and(|m| m.is_symlink());
+        let stored = || {
+            Database::open(&paths.database_file)
+                .and_then(|db| db.get_by_id(app.id))
+                .ok()
+                .flatten()
+                .map(|app| app.launch_profile)
+        };
+        let original = menu_command(&app);
+        assert!(is_link() && !original.is_empty());
+
+        let mut profile = app.launch_profile.clone();
+        profile.sandbox.enabled = true;
+        profile.extra_args = vec!["--mine".to_owned()];
+        let mut save = || {
+            runner.run(Effect::SaveProfile {
+                app: app.id,
+                rev: 1,
+                profile: Box::new(profile.clone()),
+                repo: Some("owner/painter".to_owned()),
+            });
+            match receive(&messages) {
+                Msg::ProfileSaved { result, .. } => result,
+                other => panic!("expected the saved profile, got {other:?}"),
+            }
+        };
+        let set_mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&paths.user_desktop_dir, mode).is_ok()
+        };
+        assert!(set_mode(0o555));
+        // Root ignores directory permissions.
+        let is_locked = tempfile::NamedTempFile::new_in(&paths.user_desktop_dir).is_err();
+        if is_locked {
+            assert!(save().is_err());
+            assert_eq!(menu_command(&app), original);
+            assert!(is_link(), "the launcher must be rolled back");
+            assert_eq!(stored().as_ref(), Some(&app.launch_profile));
+        }
+        assert!(set_mode(0o755));
+
+        // The same profile again: nothing may claim that it was already saved.
+        let saved = save().unwrap_or_else(|e| panic!("save: {e}"));
+        assert_eq!(saved.launch_profile, profile);
+        assert_eq!(saved.custom_update_repo.as_deref(), Some("owner/painter"));
+        assert_eq!(stored().as_ref(), Some(&profile));
+        // Our own `run` starts the sandbox and adds the arguments of the profile.
+        let command = menu_command(&app);
+        assert!(command.contains(" run painter -- "), "{command}");
+        let script = std::fs::read_to_string(&launcher).unwrap_or_default();
+        assert!(!is_link() && script.contains(" run 'painter' "), "{script}");
+    }
+
+    #[test]
+    fn saving_a_profile_leaves_a_newer_installation_alone() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let paths = test_paths(dir.path());
+        let (mut runner, messages) = runner(&paths);
+        let image = dir.path().join("Painter.AppImage");
+        let options = InstallOptions::new(aim_core::model::InstallMode::Library);
+        let install_version = |content| {
+            write_type1_appimage(&image, content);
+            install(&paths, &image, &options, |_| {})
+                .unwrap_or_else(|e| panic!("install: {e}"))
+                .record
+        };
+        let old = install_version(1);
+        // As if another process had updated the app since the window read it.
+        let new = install_version(2);
+        assert_ne!(old.source_sha256, new.source_sha256);
+        let mut profile = old.launch_profile.clone();
+        profile.extra_args = vec!["--mine".to_owned()];
+        runner.run(Effect::SaveProfile {
+            app: old.id,
+            rev: 1,
+            profile: Box::new(profile.clone()),
+            repo: None,
+        });
+        let Msg::ProfileSaved {
+            result: Ok(saved), ..
+        } = receive(&messages)
+        else {
+            panic!("not saved");
+        };
+        let expected = AppRecord {
+            launch_profile: profile,
+            ..new
+        };
+        assert_eq!(*saved, expected);
     }
 }

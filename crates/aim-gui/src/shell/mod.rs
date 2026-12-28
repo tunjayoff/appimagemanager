@@ -16,7 +16,7 @@ use crate::pages::library::LibraryPage;
 use crate::pages::maintenance::MaintenancePage;
 use crate::state::effects::EffectRunner;
 use crate::state::model::{Filter, Layout, Model, RootPage};
-use crate::state::msg::{Change, Msg, Toast, ToastAction, Tx};
+use crate::state::msg::{Change, Msg, Toast, ToastAction, Tx, UnsavedEdits};
 use crate::state::update::file_name;
 use crate::state::view_model::unmanaged_recent;
 use crate::widgets::recent_list::recent_list;
@@ -346,7 +346,7 @@ impl Shell {
             Change::ShowDetails { heading, body } => {
                 confirm::details_dialog(&heading, &body, &self.tx).present(Some(&self.window));
             }
-            Change::ConfirmClose(jobs) => self.confirm_close(jobs),
+            Change::ConfirmClose { jobs, edits } => self.confirm_close(jobs, edits),
             Change::ConfirmCleanup(items) => {
                 confirm::cleanup_dialog(&items, &model.paths.home_dir, &self.tx)
                     .present(Some(&self.window));
@@ -500,14 +500,14 @@ impl Shell {
         }
     }
 
-    fn confirm_close(&self, jobs: usize) {
+    fn confirm_close(&self, jobs: usize, edits: UnsavedEdits) {
         const NAME: &str = "confirm-close";
         let already_asking = self
             .window
             .visible_dialog()
             .is_some_and(|dialog| dialog.widget_name() == NAME);
         if !already_asking {
-            let dialog = confirm::close_dialog(jobs, &self.tx);
+            let dialog = confirm::close_dialog(jobs, edits, &self.tx);
             dialog.set_widget_name(NAME);
             dialog.present(Some(&self.window));
         }

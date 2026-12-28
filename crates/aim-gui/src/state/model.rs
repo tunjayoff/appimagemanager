@@ -435,6 +435,14 @@ impl Jobs {
             .map(|job| job.id)
     }
 
+    /// Whether the settings of `app` are about to become meaningless.
+    #[must_use]
+    pub fn is_uninstalling(&self, app: Uuid) -> bool {
+        self.running.values().any(|running| {
+            running.job.app_id == Some(app) && matches!(running.job.kind, JobKind::Uninstall { .. })
+        })
+    }
+
     #[must_use]
     pub fn busy(&self, app: Uuid) -> Option<Busy> {
         self.running

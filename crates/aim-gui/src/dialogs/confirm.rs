@@ -1,5 +1,5 @@
-use crate::state::msg::{Msg, Tx};
-use crate::state::view_model::{display_path, format_bytes, tn};
+use crate::state::msg::{Msg, Tx, UnsavedEdits};
+use crate::state::view_model::{close_text, display_path, format_bytes, tn};
 use crate::widgets::{action_row, wrapped_label};
 use aim_core::i18n::{t, tf};
 use aim_core::model::LeftoverItem;
@@ -10,12 +10,9 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Asks before quitting interrupts running installations.
-pub fn close_dialog(jobs: usize, tx: &Tx) -> adw::AlertDialog {
-    let dialog = destructive_dialog(
-        &t("close_title"),
-        &tn("close_body", jobs),
-        &t("btn_close_anyway"),
-    );
+pub fn close_dialog(jobs: usize, edits: UnsavedEdits, tx: &Tx) -> adw::AlertDialog {
+    let body = close_text(jobs, edits);
+    let dialog = destructive_dialog(&t("close_title"), &body, &t("btn_close_anyway"));
     let tx = tx.clone();
     dialog.connect_response(Some("confirm"), move |_, _| tx.send(Msg::CloseConfirmed));
     dialog

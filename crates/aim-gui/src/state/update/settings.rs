@@ -3,7 +3,7 @@
 use super::Out;
 use crate::state::error_text::ErrorText;
 use crate::state::model::Model;
-use crate::state::msg::{Change, Effect};
+use crate::state::msg::{Change, Effect, UnsavedEdits};
 use aim_core::i18n::t;
 use aim_core::model::Settings;
 use std::path::PathBuf;
@@ -65,21 +65,52 @@ impl Model {
     pub(super) fn settings_saved(&mut self, result: Result<(), ErrorText>, out: &mut Out) {
         self.settings_writes = self.settings_writes.saturating_sub(1);
         if let Err(e) = result {
-            self.closing = false;
+            self.keep_open(out);
             out.error(t("toast_settings_failed"), e);
         }
         self.close_if_ready(out);
     }
 
     pub(super) fn close_requested(&mut self, out: &mut Out) {
-        if self.jobs.is_idle() {
+        // Another process, such as the command line, can hold up the edits as well.
+        let stuck = self.closing && self.has_unsaved_edits();
+        if self.jobs.is_idle() && !stuck {
             self.begin_close(out);
         } else {
-            out.change(Change::ConfirmClose(self.jobs.count()));
+            let edits = if !self.has_unsaved_edits() {
+                UnsavedEdits::None
+            } else if self.closing {
+                UnsavedEdits::Lost
+            } else {
+                UnsavedEdits::SavedFirst
+            };
+            out.change(Change::ConfirmClose {
+                jobs: self.jobs.count(),
+                edits,
+            });
         }
     }
 
-    pub(super) fn begin_close(&mut self, out: &mut Out) {
+    pub(super) fn close_confirmed(&mut self, out: &mut Out) {
+        if self.closing {
+            // Asked again while a running operation still holds up the edits. Enough waiting.
+            out.change(Change::CloseWindow);
+            return;
+        }
+        self.begin_close(out);
+        if self.drafts.values().any(|draft| draft.saving.is_some()) {
+            out.toast(t("toast_closing"));
+        }
+    }
+
+    /// Something could not be saved, so the window stays and the waiting jobs go on.
+    pub(super) fn keep_open(&mut self, out: &mut Out) {
+        if std::mem::take(&mut self.closing) {
+            self.start_next_job(out);
+        }
+    }
+
+    fn begin_close(&mut self, out: &mut Out) {
         self.closing = true;
         // Failed drafts are not tried again, or a full disk would keep the window open forever.
         let ids: Vec<Uuid> = self

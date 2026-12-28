@@ -1,8 +1,11 @@
 //! Pure functions that turn model state into what the widgets display.
 
 use super::draft::EnvIssue;
+use super::error_text::ErrorText;
 use super::install::{InstallBlock, ModeBlock, ModeChoice, QueueItem, UpgradeKind};
 use super::model::{AppEntry, Busy, Filter, JobProgress, Model, RecentFile, UpdateState};
+use super::msg::UnsavedEdits;
+use aim_core::AimError;
 use aim_core::i18n::{Language, current_language, t, tf};
 use aim_core::integration::launcher::build_launch_plan;
 use aim_core::model::{
@@ -360,14 +363,19 @@ pub fn missing_parts(app: &AppEntry) -> String {
 }
 
 /// The command that "Launch" would run, or why it cannot run.
-pub fn command_preview(model: &Model, id: Uuid) -> Result<String, String> {
-    let record = model.effective_record(id).ok_or_else(String::new)?;
+pub fn command_preview(model: &Model, id: Uuid) -> Result<String, ErrorText> {
+    let record = model
+        .effective_record(id)
+        .ok_or_else(|| AimError::NotFound(id.to_string()))?;
     if record.launch_profile.sandbox.enabled && !model.system.has_bwrap {
-        return Err(t("sandbox_unavailable"));
+        return Err(ErrorText {
+            message: t("sandbox_unavailable"),
+            detail: None,
+        });
     }
     build_launch_plan(&record, &model.paths, &[])
         .map(|plan| plan.to_shell_preview())
-        .map_err(|e| e.to_string())
+        .map_err(ErrorText::from)
 }
 
 /// The update source embedded in the AppImage, as `owner/repo`.
@@ -532,6 +540,19 @@ impl SystemTool {
             self.missing_key
         })
     }
+}
+
+/// What the user risks by closing the window during `jobs` operations.
+#[must_use]
+pub fn close_text(jobs: usize, edits: UnsavedEdits) -> String {
+    let jobs = (jobs > 0).then(|| tn("close_body", jobs));
+    let edits = match edits {
+        UnsavedEdits::None => None,
+        UnsavedEdits::SavedFirst => Some(t("close_saves_first")),
+        UnsavedEdits::Lost => Some(t("close_loses_edits")),
+    };
+    let parts: Vec<String> = jobs.into_iter().chain(edits).collect();
+    parts.join(" ")
 }
 
 /// Looks up `{key}_one` or `{key}_other` and fills in `{count}`.
