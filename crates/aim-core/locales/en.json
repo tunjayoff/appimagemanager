@@ -357,8 +357,14 @@
   "error_io_read_only": "This location is read-only.",
   "error_desktop_entry": "The menu shortcut could not be created or changed.",
   "error_network": "The update server could not be reached or did not offer a usable file.",
+  "error_rate_limited": "GitHub's request limit was reached. Try again later.",
+  "error_release_not_found": "No matching release was found in this GitHub repository.",
+  "error_version_comparison": "The installed version ({current}) could not be compared with release “{release}”.",
   "error_integrity": "The download is damaged: its checksum doesn't match the published one.",
   "error_serialization": "Saved data could not be processed.",
   "error_tool": "A required program is missing. Sandboxing needs “bubblewrap”, and installing for all users needs PolicyKit.",
+  "error_exited_immediately": "“{name}” closed right after starting.",
+  "error_fuse_unavailable": "“{name}” needs FUSE to run. Turn on “Run Without FUSE” in its launch settings, or install fuse2.",
+  "error_custom_dir": "The chosen installation folder could not be used.",
   "error_operation": "The operation could not be completed: {reason}"
 }

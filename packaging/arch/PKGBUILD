@@ -16,6 +16,9 @@ depends=(
 makedepends=(
     'cargo'
 )
+checkdepends=(
+    'bubblewrap'
+)
 optdepends=(
     'fuse2: Run unextracted Type 2 AppImages via FUSE2'
     'fuse3: Alternative FUSE implementation'

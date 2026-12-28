@@ -6,6 +6,7 @@ pkgbase = appimagemanager
 	arch = x86_64
 	arch = aarch64
 	license = MIT
+	checkdepends = bubblewrap
 	makedepends = cargo
 	depends = gtk4>=4.14
 	depends = libadwaita>=1.5

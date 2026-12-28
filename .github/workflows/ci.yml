@@ -41,10 +41,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Clippy (CLI-only / headless)
-        run: cargo clippy -p aim-app --no-default-features -- -D warnings
+        run: cargo clippy -p aim-app --no-default-features --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test --workspace --locked
+
+      - name: Run tests (CLI-only / headless)
+        run: cargo test -p aim-app --no-default-features --locked
 
       - name: Build release binary (GUI + CLI)
         run: cargo build --release --locked -p aim-app
