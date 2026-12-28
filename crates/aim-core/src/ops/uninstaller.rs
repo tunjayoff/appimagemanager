@@ -101,7 +101,7 @@ pub fn uninstall_app_with_purge(
                             app.install_path.display()
                         );
                         return Err(AimError::Operation(format!(
-                            "refusing to remove '{}': missing '{MANAGED_MARKER_FILE}' marker; the directory may no longer belong to AppImage Manager",
+                            "refusing to remove '{}': missing '{MANAGED_MARKER_FILE}' marker; remove or move the directory manually to uninstall this record",
                             app.install_path.display()
                         )));
                     }

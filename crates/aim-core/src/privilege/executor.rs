@@ -10,12 +10,12 @@ use crate::paths::{
 };
 use crate::privilege::manifest::PrivilegedPlan;
 use crate::privilege::validator::{
-    LEGACY_V1_DESKTOP_PREFIX, PrivilegeRoots, ensure_canonical_parent_within,
+    LEGACY_V1_DESKTOP_PREFIX, O_NOFOLLOW, PrivilegeRoots, ensure_canonical_parent_within,
     open_source_file_nofollow, validate_plan, validate_plan_with_roots,
 };
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use tempfile::{NamedTempFile, TempDir};
@@ -118,6 +118,9 @@ pub fn execute_manifest_with_roots(manifest_path: &Path, roots: &PrivilegeRoots)
         serde_json::from_slice(&raw).map_err(|e| AimError::Serialization(e.to_string()))?;
 
     validate_plan_with_roots(&plan, roots)?;
+    // Serialize concurrent helper invocations across users so one invocation never deletes
+    // another user's in-flight `.tmp*` staging directory.
+    let _helper_lock = acquire_helper_lock(roots)?;
 
     match plan {
         PrivilegedPlan::InstallSystem {
@@ -152,6 +155,23 @@ pub fn execute_manifest_with_roots(manifest_path: &Path, roots: &PrivilegeRoots)
         ),
         PrivilegedPlan::RemoveOrphanFiles { paths } => apply_remove_orphans(roots, &paths),
     }
+}
+
+/// Acquires an exclusive root-owned advisory lock in `roots.system_apps_dir` for the lifetime of
+/// a helper invocation.
+fn acquire_helper_lock(roots: &PrivilegeRoots) -> Result<File> {
+    fs::create_dir_all(&roots.system_apps_dir)?;
+    let lock_path = roots.system_apps_dir.join(".aim-helper.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 #[allow(clippy::too_many_arguments)]

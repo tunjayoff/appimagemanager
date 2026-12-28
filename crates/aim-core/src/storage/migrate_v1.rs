@@ -1,5 +1,5 @@
 use crate::appimage::inspect::derive_slug;
-use crate::error::Result;
+use crate::error::{AimError, Result};
 use crate::model::{
     AppRecord, DefaultInstallMode, InstallMode, LaunchProfile, Settings, ThemePreference,
 };
@@ -57,6 +57,7 @@ pub fn migrate_v1_if_present(paths: &AppPaths, db: &Database) -> Result<usize> {
     }
     let _lock = OperationLock::acquire(paths)?;
 
+    let mut installed_error: Option<AimError> = None;
     if paths.v1_installed_json.is_file() {
         match std::fs::read_to_string(&paths.v1_installed_json) {
             Ok(raw) => match serde_json::from_str::<V1Database>(&raw) {
@@ -95,9 +96,23 @@ pub fn migrate_v1_if_present(paths: &AppPaths, db: &Database) -> Result<usize> {
                     if let Err(rename_err) = std::fs::rename(&paths.v1_installed_json, &corrupt) {
                         warn!("Could not quarantine malformed v1 installed.json: {rename_err}");
                     }
+                    installed_error = Some(AimError::Serialization(format!(
+                        "malformed v1 installed.json (moved to {}): {e}",
+                        corrupt.display()
+                    )));
                 }
             },
-            Err(e) => warn!("Could not read v1 installed.json: {e}"),
+            Err(e) => {
+                warn!("Could not read v1 installed.json: {e}");
+                let corrupt = paths.v1_installed_json.with_extension("json.v1.corrupt");
+                if let Err(rename_err) = std::fs::rename(&paths.v1_installed_json, &corrupt) {
+                    warn!("Could not quarantine unreadable v1 installed.json: {rename_err}");
+                }
+                installed_error = Some(AimError::Operation(format!(
+                    "could not read v1 installed.json (moved to {}): {e}",
+                    corrupt.display()
+                )));
+            }
         }
     }
 
@@ -145,6 +160,10 @@ pub fn migrate_v1_if_present(paths: &AppPaths, db: &Database) -> Result<usize> {
                 }
             }
         }
+    }
+
+    if let Some(err) = installed_error {
+        return Err(err);
     }
 
     Ok(imported_apps)

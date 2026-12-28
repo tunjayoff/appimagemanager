@@ -40,14 +40,14 @@ const O_DIRECTORY: i32 = 0o200_000;
     target_arch = "powerpc",
     target_arch = "powerpc64"
 ))]
-const O_NOFOLLOW: i32 = 0o100_000;
+pub(crate) const O_NOFOLLOW: i32 = 0o100_000;
 #[cfg(not(any(
     target_arch = "aarch64",
     target_arch = "arm",
     target_arch = "powerpc",
     target_arch = "powerpc64"
 )))]
-const O_NOFOLLOW: i32 = 0o400_000;
+pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
 
 /// Target root directories and security constraints for privileged manifest operations.
 ///

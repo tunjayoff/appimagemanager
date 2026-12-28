@@ -107,12 +107,10 @@ fn plan_for_session(
     let sandboxed = profile.sandbox.enabled;
     let extracted = app.install_mode.is_extracted();
 
-    // Inside the sandbox the app is started directly, so its `bin` entry need not be visible.
-    let bin_entry = app
-        .bin_symlink
-        .as_deref()
-        .filter(|p| !sandboxed && p.exists());
-    let program = bin_entry.unwrap_or(&app.executable_path);
+    // Always invoke the app's own executable directly rather than `~/.local/bin/<slug>`: the bin
+    // entry may be a sandbox wrapper calling `appimagemanager run` (which would recurse forever
+    // once sandbox is turned off) or a user-replaced script.
+    let program = &app.executable_path;
 
     // The author's own variables come first, then action overrides, then ours and the user's.
     let mut env = app.exec_env.clone();
@@ -123,8 +121,8 @@ fn plan_for_session(
             warn!("Ignoring invalid environment variable name: {key}");
         }
     }
-    if extracted && bin_entry.is_none() {
-        // Normally exported by the wrapper script.
+    if extracted {
+        // Exported directly here since we bypass the wrapper script in `bin`.
         let app_dir = app.install_path.to_string_lossy().into_owned();
         env.insert("APPDIR".to_owned(), app_dir);
         env.insert("DESKTOPINTEGRATION".to_owned(), "1".to_owned());
@@ -155,7 +153,7 @@ fn plan_for_session(
         .cloned();
     if !sandboxed {
         return Ok(LaunchPlan {
-            program: program.to_path_buf(),
+            program: program.clone(),
             args: app_args.collect(),
             env,
         });
@@ -649,5 +647,33 @@ mod tests {
             .map(|m| m.permissions().mode() & 0o777)
             .unwrap_or(0);
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn unsandboxed_plan_bypasses_stale_sandbox_bin_wrapper() {
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let stale_bin = tmp.path().join("demo");
+        assert!(
+            fs::write(
+                &stale_bin,
+                "#!/bin/sh\n# Managed by AppImage Manager\nexec appimagemanager run 'demo' -- \"$@\"\n"
+            )
+            .is_ok()
+        );
+        let mut app = app(InstallMode::ExtractUser, "/apps/demo", "/apps/demo/AppRun");
+        app.bin_symlink = Some(stale_bin);
+        app.launch_profile.sandbox.enabled = false;
+
+        let host = HostSession {
+            fuse_available: true,
+            ..HostSession::default()
+        };
+        let p = plan(&app, &host);
+        assert_eq!(p.program, Path::new("/apps/demo/AppRun"));
+        assert_eq!(p.env.get("APPDIR").map(String::as_str), Some("/apps/demo"));
+        assert_eq!(
+            p.env.get("DESKTOPINTEGRATION").map(String::as_str),
+            Some("1")
+        );
     }
 }

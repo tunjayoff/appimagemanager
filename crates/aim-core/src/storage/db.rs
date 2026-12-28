@@ -125,6 +125,7 @@ impl Database {
                 ALTER TABLE apps ADD COLUMN recommended_qt_xcb INTEGER NOT NULL DEFAULT 0;
                 ",
             )?;
+            backfill_recommended_qt_xcb(&txn)?;
         }
 
         txn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
@@ -222,29 +223,22 @@ impl Database {
         Ok(())
     }
 
-    /// Updates only the launch profile, custom update repository, and `updated_at` timestamp
-    /// of an existing app record without overwriting install paths or metadata.
+    /// Updates only the launch profile and custom update repository of an existing app record
+    /// without overwriting install paths, metadata, or `updated_at`.
     pub fn update_launch_profile(
         &self,
         id: Uuid,
         launch_profile: &LaunchProfile,
         custom_update_repo: Option<&str>,
-        updated_at: DateTime<Utc>,
     ) -> Result<bool> {
         let launch_profile_json = serde_json::to_string(launch_profile)
             .map_err(|e| AimError::Serialization(e.to_string()))?;
         let affected = self.conn.execute(
             "UPDATE apps
              SET launch_profile_json = ?2,
-                 custom_update_repo = ?3,
-                 updated_at = ?4
+                 custom_update_repo = ?3
              WHERE id = ?1",
-            params![
-                id.to_string(),
-                launch_profile_json,
-                custom_update_repo,
-                updated_at.to_rfc3339(),
-            ],
+            params![id.to_string(), launch_profile_json, custom_update_repo],
         )?;
         Ok(affected > 0)
     }
@@ -362,6 +356,23 @@ fn backfill_upstream_commands(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Seeds `recommended_qt_xcb` for pre-v3 rows that already had `force_qt_xcb` enabled.
+fn backfill_recommended_qt_xcb(conn: &Connection) -> Result<()> {
+    let entries: Vec<(String, String)> = conn
+        .prepare("SELECT id, launch_profile_json FROM apps")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, profile_json) in entries {
+        if serde_json::from_str::<LaunchProfile>(&profile_json).is_ok_and(|p| p.force_qt_xcb) {
+            conn.execute(
+                "UPDATE apps SET recommended_qt_xcb = 1 WHERE id = ?1",
+                params![id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Case-folds a name and treats the Turkish `I`/`ı` and `İ`/`i` pairs as one letter, so a name
 /// is found whichever keyboard layout or locale it was typed with.
 fn fold_name(name: &str) -> String {
@@ -379,12 +390,24 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
 
+    let slug: String = row.get(1)?;
+    let name: String = row.get(2)?;
+
     let categories_json: String = row.get(5)?;
     let categories: Vec<String> = serde_json::from_str(&categories_json).unwrap_or_default();
 
     let install_mode_json: String = row.get(6)?;
     let install_mode: InstallMode = serde_json::from_str(&install_mode_json).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt install_mode_json for app '{name}' ({slug}): {e}; inspect or delete this row in apps.db"
+                ),
+            )),
+        )
     })?;
 
     let icons_json: String = row.get(12)?;
@@ -392,7 +415,16 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
 
     let profile_json: String = row.get(17)?;
     let launch_profile: LaunchProfile = serde_json::from_str(&profile_json).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(17, rusqlite::types::Type::Text, Box::new(e))
+        rusqlite::Error::FromSqlConversionFailure(
+            17,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt launch_profile_json for app '{name}' ({slug}): {e}; inspect or delete this row in apps.db"
+                ),
+            )),
+        )
     })?;
 
     let exec_args_json: String = row.get(20)?;
@@ -415,8 +447,8 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
 
     Ok(AppRecord {
         id,
-        slug: row.get(1)?,
-        name: row.get(2)?,
+        slug,
+        name,
         version: row.get(3)?,
         comment: row.get(4)?,
         categories,
@@ -497,18 +529,26 @@ mod tests {
             Some("/no/such.desktop".to_owned()),
             None,
         ];
-        for (n, desktop_file) in desktop_files.iter().enumerate() {
+        let profiles = [
+            "{\"extra_args\":[\"--mine\"],\"force_qt_xcb\":true}",
+            "{\"extra_args\":[\"--mine\"]}",
+            "{\"extra_args\":[\"--mine\"]}",
+        ];
+        for (n, (desktop_file, profile_json)) in
+            desktop_files.iter().zip(profiles.iter()).enumerate()
+        {
             let inserted = conn.execute(
                 "INSERT INTO apps (id, slug, name, version, install_mode_json, install_path,
                                    executable_path, desktop_file, launch_profile_json,
                                    installed_at, updated_at)
                  VALUES (?1, ?2, ?2, '1', '{\"type\":\"library\"}', '/x', '/x', ?3,
-                         '{\"extra_args\":[\"--mine\"]}', '2026-01-01T00:00:00Z',
+                         ?4, '2026-01-01T00:00:00Z',
                          '2026-01-01T00:00:00Z')",
                 params![
                     Uuid::from_u128(n as u128).to_string(),
                     format!("app{n}"),
-                    desktop_file
+                    desktop_file,
+                    profile_json
                 ],
             );
             assert_eq!(inserted.ok(), Some(1));
@@ -538,6 +578,7 @@ mod tests {
         );
         assert_eq!(apps[0].exec_args, ["--no-sandbox"]);
         assert_eq!(apps[0].exec_env.get("FOO").map(String::as_str), Some("bar"));
+        assert!(apps[0].recommended_qt_xcb);
         for app in &apps[1..] {
             assert!(app.exec_args.is_empty() && app.exec_env.is_empty());
             assert!(!app.recommended_qt_xcb);
@@ -557,7 +598,12 @@ mod tests {
             params![id.to_string()],
         );
         assert_eq!(inserted.ok(), Some(1));
-        assert!(matches!(db.get_by_id(id), Err(AimError::Database(_))));
+        let err = db
+            .get_by_id(id)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("Demo") && err.contains("demo"), "{err}");
         assert!(matches!(db.list_apps(), Err(AimError::Database(_))));
 
         // Fix profile, corrupt install_mode_json: must also fail closed rather than becoming Library.
@@ -618,8 +664,9 @@ mod tests {
         let mut profile = LaunchProfile::default();
         profile.sandbox.enabled = true;
         profile.extra_args = vec!["--extra".into()];
+        let original_updated_at = record.updated_at;
         let updated = db
-            .update_launch_profile(id, &profile, Some("owner/repo"), Utc::now())
+            .update_launch_profile(id, &profile, Some("owner/repo"))
             .unwrap_or_else(|e| panic!("update: {e}"));
         assert!(updated);
 
@@ -630,6 +677,7 @@ mod tests {
         assert_eq!(loaded.launch_profile, profile);
         assert_eq!(loaded.custom_update_repo.as_deref(), Some("owner/repo"));
         assert_eq!(loaded.version, "2.0");
+        assert_eq!(loaded.updated_at, original_updated_at);
         assert!(loaded.recommended_qt_xcb);
     }
 }

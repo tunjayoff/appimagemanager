@@ -667,6 +667,11 @@ fn rewrite_desktop_entry(
     let mut saw_entry = false;
     for section in &sections {
         let name = section.first().copied().and_then(section_name);
+        // Drop invalid section headers containing `[` or `]` (e.g. KDE `[Desktop Entry][$i]`),
+        // which violate the Desktop Entry Spec and let KConfig override our managed entries.
+        if name.is_some_and(|n| n.contains(['[', ']'])) {
+            continue;
+        }
         let is_entry = is_main_section(section);
         let is_action = name.is_some_and(|n| n.starts_with("Desktop Action "));
         saw_entry |= is_entry;
@@ -738,9 +743,12 @@ fn write_section(out: &mut String, section: &[&str], mut managed: Vec<(&str, Opt
 
     for line in body {
         match split_key_value(line) {
+            Some((key, _)) if !is_valid_desktop_key(key) => {
+                // Drop keys with invalid characters (e.g. `\x45xec`) or KDE `$e`/`$i` suffixes.
+            }
             Some((key, _)) if owned_keys.iter().any(|owned| key_matches_owned(key, owned)) => {
-                // Exact matches replace the key in place once; bracketed variants (`Exec[$e]`,
-                // `Exec[tr]`, etc.) are dropped without consuming the plain key replacement.
+                // Exact matches replace the key in place once; bracketed variants (`Exec[tr]`,
+                // etc.) are dropped without consuming the plain key replacement.
                 if let Some((_, value)) = managed.iter_mut().find(|(k, _)| *k == key)
                     && let Some(value) = value.take()
                 {
@@ -761,6 +769,30 @@ fn write_section(out: &mut String, section: &[&str], mut managed: Vec<(&str, Opt
     for line in trailing_blank {
         out.push_str(line);
         out.push('\n');
+    }
+}
+
+/// Validates Desktop Entry key syntax (`A-Za-z0-9-` plus optional `[locale]` suffix).
+/// Rejects escape sequences such as `\x45xec` and KDE directive suffixes such as `[$e]`/`[$i]`.
+fn is_valid_desktop_key(key: &str) -> bool {
+    let (base, suffix) = match key.split_once('[') {
+        Some((base, rest)) => (base.trim_end(), Some(rest)),
+        None => (key, None),
+    };
+    if base.is_empty() || !base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(rest) => {
+            let Some(locale) = rest.strip_suffix(']') else {
+                return false;
+            };
+            !locale.is_empty()
+                && locale
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.' | b'-'))
+        }
     }
 }
 
@@ -1129,5 +1161,38 @@ Exec=env LD_PRELOAD=/tmp/evil.so demo --new %U
             "{}",
             execs[1]
         );
+    }
+
+    #[test]
+    fn invalid_section_headers_and_escaped_keys_are_dropped() {
+        let raw = "\
+[Desktop Entry]
+Type=Application
+Name=Demo
+Name[tr]=Demo TR
+Comment[pt_BR]=Exemplo
+Name[sr@latin]=Demo SR
+Exec=demo %U
+\\x45xec=/tmp/evil3
+Name[$e]=$(id)
+
+[Desktop Entry][$i]
+Exec=/tmp/evil2
+";
+        let out = rewrite_fresh(raw, "/home/u/.local/bin/demo", &sandboxed());
+        assert!(out.contains("Name[tr]=Demo TR"), "{out}");
+        assert!(out.contains("Comment[pt_BR]=Exemplo"), "{out}");
+        assert!(out.contains("Name[sr@latin]=Demo SR"), "{out}");
+        for forbidden in [
+            "[$i]",
+            "[$e]",
+            "/tmp/evil2",
+            "/tmp/evil3",
+            "\\x45xec",
+            "$(id)",
+        ] {
+            assert!(!out.contains(forbidden), "leaked '{forbidden}' in:\n{out}");
+        }
+        assert_eq!(values(&out, "Exec"), [run("%U")]);
     }
 }

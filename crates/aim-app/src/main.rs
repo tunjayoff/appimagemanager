@@ -299,7 +299,9 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
     let paths = AppPaths::resolve()?;
     paths.ensure_base_dirs()?;
     let db = Database::open(&paths.database_file)?;
-    let _ = migrate_v1_if_present(&paths, &db)?;
+    if let Err(e) = migrate_v1_if_present(&paths, &db) {
+        print_error(format_args!("Warning: {e}"));
+    }
     let settings = load_settings(&paths.settings_file)?;
     i18n::set_language_from_setting(&settings.language);
 
@@ -407,8 +409,13 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
                         cleanup.failed_count
                     ));
                 }
+                if let Some(err) = &cleanup.error {
+                    print_error(format_args!("Privileged cleanup error: {err}"));
+                }
             }
-            return Ok(exit_code(cleanup.failed_count));
+            return Ok(exit_code(
+                cleanup.failed_count + usize::from(cleanup.error.is_some()),
+            ));
         }
         Commands::Diagnostics { json } => {
             let diag = collect_diagnostics();
@@ -784,6 +791,8 @@ struct CleanupReport {
     skipped_count: usize,
     skipped_in_use_count: usize,
     failed_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -845,6 +854,7 @@ fn clean_leftovers(
         removed: outcome.removed,
         skipped_in_use: outcome.skipped_in_use,
         failed: outcome.failed,
+        error: outcome.privileged_error,
         found,
     })
 }

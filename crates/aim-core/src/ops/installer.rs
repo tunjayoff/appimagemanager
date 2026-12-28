@@ -206,10 +206,12 @@ where
 }
 
 /// Atomically updates an app's `LaunchProfile` and `custom_update_repo` under [`OperationLock`],
-/// synchronizing the user's `.desktop` entry and `bin` launcher and rolling them back on failure.
+/// synchronizing the user's `.desktop` entry and managed `bin` launcher and rolling them back on
+/// failure.
 ///
-/// Only the `launch_profile_json`, `custom_update_repo`, and `updated_at` columns are modified in
-/// SQLite, so concurrent metadata fields are never overwritten.
+/// Only the `launch_profile_json` and `custom_update_repo` columns are modified in SQLite; install
+/// metadata and `updated_at` are preserved. If the user replaced `~/.local/bin/<slug>` with a
+/// foreign script, it is left untouched with a warning rather than blocking the profile save.
 pub fn save_launch_profile(
     paths: &AppPaths,
     db: &Database,
@@ -224,25 +226,38 @@ pub fn save_launch_profile(
 
     let mut txn = InstallTransaction::default();
     if !record.install_mode.requires_root() {
+        let mut bin_is_managed = false;
         if let Some(bin_entry) = &record.bin_symlink {
             let roots = managed_roots(paths);
             let targets = known_targets(&record);
-            ensure_bin_entry_available(bin_entry, &roots, &targets)?;
-            txn.protect(bin_entry)?;
-            sync_user_bin_entry(bin_entry, &record, &profile)?;
+            if bin_entry.symlink_metadata().is_err()
+                || is_managed_bin_entry(bin_entry, &roots, &targets)
+            {
+                txn.protect(bin_entry)?;
+                sync_user_bin_entry(bin_entry, &record, &profile)?;
+                bin_is_managed = true;
+            } else {
+                warn!(
+                    "Keeping {}: it was not created by AppImage Manager; launcher script was not updated",
+                    bin_entry.display()
+                );
+            }
         }
         if let Some(desktop) = record.desktop_file.as_deref().filter(|p| p.is_file()) {
             txn.protect(desktop)?;
-            let exec_target = record
-                .bin_symlink
-                .as_deref()
-                .unwrap_or(&record.executable_path);
+            let exec_target = if bin_is_managed {
+                record
+                    .bin_symlink
+                    .as_deref()
+                    .unwrap_or(&record.executable_path)
+            } else {
+                &record.executable_path
+            };
             update_desktop_exec_in_place(desktop, &record.slug, exec_target, &profile)?;
         }
     }
 
-    let now = Utc::now();
-    let updated = db.update_launch_profile(id, &profile, custom_update_repo.as_deref(), now)?;
+    let updated = db.update_launch_profile(id, &profile, custom_update_repo.as_deref())?;
     if !updated {
         return Err(AimError::NotFound(id.to_string()));
     }
@@ -250,7 +265,6 @@ pub fn save_launch_profile(
     txn.commit();
     record.launch_profile = profile;
     record.custom_update_repo = custom_update_repo;
-    record.updated_at = now;
     Ok(record)
 }
 

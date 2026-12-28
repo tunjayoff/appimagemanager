@@ -1321,7 +1321,15 @@ fn p1_2_helper_install_atomic_upgrade_rollback_and_uninstall_lifecycle() {
     assert_eq!(mode_of(&icon_target), 0o644);
     assert!(read(&install_dir.join("AppRun")).contains("v1"));
     assert!(install_dir.join(".aim_managed").is_file());
-    assert_eq!(ok(fs::read_dir(&roots.system_apps_dir)).count(), 1);
+    let system_entries = || {
+        let mut names: Vec<String> = ok(fs::read_dir(&roots.system_apps_dir))
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(system_entries(), [".aim-helper.lock", "demo"]);
 
     // 2. Mid-upgrade rollback: block icon target with a directory so InstallSystem fails AFTER
     //    `install_dir`, `bin_target`, and `desktop_target` have already been swapped.
@@ -1346,7 +1354,7 @@ fn p1_2_helper_install_atomic_upgrade_rollback_and_uninstall_lifecycle() {
     assert!(read(&install_dir.join("AppRun")).contains("v1"));
     assert!(read(&bin_target).contains("v1"));
     assert!(read(&desktop_target).contains("Demo v1"));
-    assert_eq!(ok(fs::read_dir(&roots.system_apps_dir)).count(), 1);
+    assert_eq!(system_entries(), [".aim-helper.lock", "demo"]);
 
     // 3. Successful upgrade to v2 after clearing blocker
     ok(fs::remove_dir_all(&icon_target));
@@ -1368,7 +1376,7 @@ fn p1_2_helper_install_atomic_upgrade_rollback_and_uninstall_lifecycle() {
     assert!(read(&install_dir.join("AppRun")).contains("v2"));
     assert!(read(&bin_target).contains("v2"));
     assert_eq!(read(&icon_target), "png-v2");
-    assert_eq!(ok(fs::read_dir(&roots.system_apps_dir)).count(), 1);
+    assert_eq!(system_entries(), [".aim-helper.lock", "demo"]);
 
     // 4. Clean uninstall
     let m_un = write_manifest(
@@ -2057,6 +2065,10 @@ fn p2_1_sandbox_bin_wrapper_save_launch_profile_rollback_and_recommended_qt_xcb(
         Some("owner/qtdemo".into()),
     ));
     assert_eq!(saved.custom_update_repo.as_deref(), Some("owner/qtdemo"));
+    assert_eq!(
+        saved.updated_at, app.updated_at,
+        "saving a launch profile must not alter updated_at"
+    );
     assert!(saved.recommended_qt_xcb);
     assert!(
         bin.symlink_metadata().is_ok_and(|m| m.is_symlink()),
@@ -2068,6 +2080,32 @@ fn p2_1_sandbox_bin_wrapper_save_launch_profile_rollback_and_recommended_qt_xcb(
             .first()
             .is_some_and(|line| line.contains("--safe") && !line.contains(" run qtdemo "))
     );
+
+    // Replacing ~/.local/bin/<slug> with a foreign user script must NOT block profile saves;
+    // the foreign script is preserved untouched while DB and .desktop are still updated.
+    ok(fs::remove_file(&bin));
+    let foreign_script = "#!/bin/sh\necho user-owned-script\n";
+    write(&bin, foreign_script);
+    let mut foreign_profile = off_profile.clone();
+    foreign_profile.extra_args = vec!["--with-foreign-bin".into()];
+    let saved_foreign = ok(save_launch_profile(
+        &env.paths,
+        &env.db,
+        app.id,
+        foreign_profile,
+        Some("owner/qtdemo".into()),
+    ));
+    assert_eq!(read(&bin), foreign_script);
+    assert_eq!(saved_foreign.updated_at, app.updated_at);
+    assert!(
+        exec_lines(&read(&desktop))
+            .first()
+            .is_some_and(|line| line.contains("--with-foreign-bin")
+                && line.contains(&app.executable_path.to_string_lossy().into_owned()))
+    );
+    // Restore our managed symlink so the rollback check below tests symlink restoration too.
+    ok(fs::remove_file(&bin));
+    ok(symlink(&app.executable_path, &bin));
 
     // Simulate a DB update failure via a SQLite trigger -> .desktop and bin_entry must roll back!
     let conn = ok(rusqlite::Connection::open(&env.paths.database_file));
@@ -2236,9 +2274,13 @@ fn p2_3_v1_migration_classifies_registered_handles_slug_collisions_and_quarantin
     assert!(ok(env.db.get_by_slug("demo-app")).is_some());
     assert!(ok(env.db.get_by_slug("demo-app-2")).is_some());
 
-    // Malformed installed.json must be quarantined to .v1.corrupt so it is not re-parsed forever.
+    // Malformed installed.json must be quarantined to .v1.corrupt AND return Err once so UIs
+    // report the problem; the next startup sees no installed.json and returns Ok(0).
     write(&env.paths.v1_installed_json, "{not valid json");
-    assert_eq!(ok(migrate_v1_if_present(&env.paths, &env.db)), 0);
+    assert!(matches!(
+        migrate_v1_if_present(&env.paths, &env.db),
+        Err(AimError::Serialization(_))
+    ));
     assert!(!env.paths.v1_installed_json.exists());
     assert!(
         env.paths
@@ -2246,6 +2288,7 @@ fn p2_3_v1_migration_classifies_registered_handles_slug_collisions_and_quarantin
             .with_extension("json.v1.corrupt")
             .is_file()
     );
+    assert_eq!(ok(migrate_v1_if_present(&env.paths, &env.db)), 0);
 }
 
 #[test]
@@ -2369,4 +2412,95 @@ fn p2_3_register_mode_preserves_0600_privacy_with_owner_exec_only() {
 
     let app = ok(env.install(&image, InstallMode::RegisterInPlace));
     assert_eq!(mode_of(&app.install_path), 0o700);
+}
+
+#[test]
+fn p2_1_stale_sandbox_bin_wrapper_does_not_recurse_when_sandbox_disabled() {
+    let env = Env::new();
+    let out = env.path("direct-launch.txt");
+    let image = Fixture::new("NoLoop", "1").build(&env.path("noloop.AppImage"));
+    let mut opts = InstallOptions::new(InstallMode::ExtractUser);
+    opts.enable_default_sandbox = true;
+    let mut app = ok(env.install_with(&image, &opts)).record;
+
+    // Bin entry is a sandbox wrapper invoking `appimagemanager run`.
+    let bin = app.bin_symlink.clone().unwrap_or_default();
+    assert!(read(&bin).contains(" run 'noloop' -- \"$@\"\n"));
+
+    // Simulate disabling sandbox in DB without updating the bin wrapper (the GUI desync scenario).
+    app.launch_profile.sandbox.enabled = false;
+    ok(env.db.upsert_app(&app));
+    write(
+        &app.executable_path,
+        &format!(
+            "#!/bin/sh\nprintf 'APPDIR=%s\\n' \"$APPDIR\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\n",
+            out.display()
+        ),
+    );
+    ok(fs::set_permissions(
+        &app.executable_path,
+        fs::Permissions::from_mode(0o755),
+    ));
+
+    let plan = ok(build_launch_plan(&app, &env.paths, &[]));
+    assert_eq!(plan.program, app.executable_path);
+    ok(launch_app(&app, &env.paths, &[]));
+    assert!(
+        wait_for(&out, Duration::from_secs(10)),
+        "app did not launch directly"
+    );
+    assert_eq!(
+        read(&out),
+        format!("APPDIR={}\n", app.install_path.display())
+    );
+}
+
+#[test]
+fn p1_2_helper_lock_serializes_concurrent_invocations() {
+    let tmp = ok(TempDir::new());
+    let roots = test_privilege_roots(tmp.path(), None);
+    ok(fs::create_dir_all(&roots.system_apps_dir));
+
+    let orphan = roots.system_apps_dir.join("stale-app");
+    write(&orphan.join(".aim_managed"), "v2");
+    let manifest = write_manifest(
+        tmp.path(),
+        "clean.json",
+        &PrivilegedPlan::RemoveOrphanFiles {
+            paths: vec![orphan.clone()],
+        },
+    );
+
+    // Hold `.aim-helper.lock` exclusively before starting the helper in another thread.
+    let lock_file = ok(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(roots.system_apps_dir.join(".aim-helper.lock")));
+    ok(lock_file.lock());
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let roots_bg = roots.clone();
+    let worker = std::thread::spawn(move || {
+        let res = execute_manifest_with_roots(&manifest, &roots_bg);
+        let _ = done_tx.send(res);
+    });
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "helper must wait while .aim-helper.lock is held"
+    );
+    assert!(
+        orphan.exists(),
+        "orphan must not be touched before lock release"
+    );
+
+    ok(lock_file.unlock());
+    let res = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|e| panic!("helper did not finish after unlock: {e}"));
+    ok(res);
+    let _ = worker.join();
+    assert!(!orphan.exists());
 }

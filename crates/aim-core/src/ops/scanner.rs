@@ -356,6 +356,10 @@ pub struct LeftoverRemovalOutcome {
     pub removed: Vec<PathBuf>,
     pub skipped_in_use: Vec<PathBuf>,
     pub failed: Vec<PathBuf>,
+    /// Set when privileged cleanup failed or was cancelled; user-owned removals in [`Self::removed`]
+    /// are still preserved and remaining root-owned items appear in [`Self::failed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileged_error: Option<String>,
 }
 
 /// Removes selected leftover items, batching any root-owned items into a single `pkexec` call.
@@ -363,16 +367,31 @@ pub struct LeftoverRemovalOutcome {
 /// Waits for running installs, then skips every item that has come to belong to an app since it
 /// was found: a scan can see the files of an install that is not in the database yet.
 pub fn remove_leftovers(paths: &AppPaths, db: &Database, items: &[LeftoverItem]) -> Result<usize> {
-    remove_leftovers_detailed(paths, db, items).map(|outcome| outcome.removed.len())
+    let (outcome, priv_err) = remove_leftovers_with_runner(paths, db, items, run_privileged_plan)?;
+    if let Some(err) = priv_err {
+        return Err(err);
+    }
+    Ok(outcome.removed.len())
 }
 
 /// Like [`remove_leftovers`], returning separate lists of removed, skipped (in-use), and failed
-/// paths so callers can distinguish skipped items from real failures.
+/// paths so callers can distinguish skipped items from real failures and keep partial results even
+/// when privileged cleanup fails or is cancelled.
 pub fn remove_leftovers_detailed(
     paths: &AppPaths,
     db: &Database,
     items: &[LeftoverItem],
 ) -> Result<LeftoverRemovalOutcome> {
+    let (outcome, _) = remove_leftovers_with_runner(paths, db, items, run_privileged_plan)?;
+    Ok(outcome)
+}
+
+fn remove_leftovers_with_runner(
+    paths: &AppPaths,
+    db: &Database,
+    items: &[LeftoverItem],
+    run_privileged: impl FnOnce(&PrivilegedPlan) -> Result<()>,
+) -> Result<(LeftoverRemovalOutcome, Option<crate::error::AimError>)> {
     let lock = OperationLock::acquire(paths)?;
     remove_abandoned_staging(paths, &lock);
     let mut in_use = HashSet::new();
@@ -416,10 +435,15 @@ pub fn remove_leftovers_detailed(
         }
     }
 
+    let mut priv_err = None;
     if !root_paths.is_empty() {
-        run_privileged_plan(&PrivilegedPlan::RemoveOrphanFiles {
+        if let Err(e) = run_privileged(&PrivilegedPlan::RemoveOrphanFiles {
             paths: root_paths.clone(),
-        })?;
+        }) {
+            warn!("Privileged leftover cleanup failed: {e}");
+            outcome.privileged_error = Some(e.to_string());
+            priv_err = Some(e);
+        }
         for path in root_paths {
             if path.symlink_metadata().is_err() {
                 outcome.removed.push(path);
@@ -429,7 +453,7 @@ pub fn remove_leftovers_detailed(
         }
     }
 
-    Ok(outcome)
+    Ok((outcome, priv_err))
 }
 
 /// Total size of a file or directory tree. Symlinks inside a tree are not followed.
@@ -441,4 +465,67 @@ fn compute_path_size(path: &Path) -> u64 {
         .filter(fs::Metadata::is_file)
         .map(|m| m.len())
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::AimError;
+    use tempfile::TempDir;
+
+    #[test]
+    fn privileged_cleanup_failure_preserves_user_removals_and_reports_failed_root_items() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let home = tmp.path().join("home");
+        let paths = AppPaths::from_roots(
+            home.clone(),
+            &home.join(".config"),
+            &home.join(".local/share"),
+            &home.join(".cache"),
+        );
+        assert!(paths.ensure_base_dirs().is_ok());
+        let db = Database::open(&paths.database_file).unwrap_or_else(|e| panic!("db: {e}"));
+
+        let user_orphan = paths.user_apps_dir.join("stale");
+        assert!(fs::create_dir_all(&user_orphan).is_ok());
+        assert!(fs::write(user_orphan.join(MANAGED_MARKER_FILE), "v2").is_ok());
+        let fake_root_orphan = tmp.path().join("opt-app");
+        assert!(fs::create_dir_all(&fake_root_orphan).is_ok());
+
+        let items = vec![
+            LeftoverItem {
+                path: user_orphan.clone(),
+                label: "stale".into(),
+                kind: LeftoverKind::MarkedInstallDir,
+                requires_root: false,
+                size_bytes: 0,
+                may_belong_to_other_user: false,
+            },
+            LeftoverItem {
+                path: fake_root_orphan.clone(),
+                label: "opt-app".into(),
+                kind: LeftoverKind::MarkedInstallDir,
+                requires_root: true,
+                size_bytes: 0,
+                may_belong_to_other_user: true,
+            },
+        ];
+
+        let (outcome, err) = remove_leftovers_with_runner(&paths, &db, &items, |_| {
+            Err(AimError::PrivilegeDenied("cancelled".into()))
+        })
+        .unwrap_or_else(|e| panic!("runner: {e}"));
+
+        assert!(matches!(err, Some(AimError::PrivilegeDenied(_))));
+        assert!(!user_orphan.exists(), "user item should have been removed");
+        assert!(fake_root_orphan.exists(), "root item remains on disk");
+        assert_eq!(outcome.removed, vec![user_orphan]);
+        assert_eq!(outcome.failed, vec![fake_root_orphan]);
+        assert!(
+            outcome
+                .privileged_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("cancelled"))
+        );
+    }
 }
