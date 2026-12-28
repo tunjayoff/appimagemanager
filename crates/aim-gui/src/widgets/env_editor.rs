@@ -1,4 +1,4 @@
-use super::args_row::set_error;
+use super::args_row::{link_error, set_field_error};
 use super::{icon_button, remove_children, set_accessible_label};
 use crate::state::draft::{EnvRow, EnvRowId, ProfileDraft};
 use crate::state::msg::{EnvFocus, Msg, ProfileEdit, Tx};
@@ -98,7 +98,7 @@ impl EnvEditor {
     /// Updates the error texts without touching what the user is typing.
     pub fn sync(&self, draft: &ProfileDraft) {
         for (row, issue) in self.rows.iter().zip(draft.env_issues()) {
-            set_error(&row.key, issue.is_some());
+            set_field_error(&row.key, issue.is_some());
             row.issue.set_visible(issue.is_some());
             if let Some(issue) = issue {
                 row.issue.set_label(&env_issue_text(issue));
@@ -127,6 +127,7 @@ impl EnvEditor {
             .wrap(true)
             .css_classes(["caption", "error"])
             .build();
+        link_error(&key, &issue);
 
         self.on_edit(&key, move |text| ProfileEdit::EnvKey(id, text));
         self.on_edit(&value, move |text| ProfileEdit::EnvValue(id, text));

@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 const SORT: &str = "library-sort";
 const SIDEBAR: &str = "toggle-sidebar";
+/// Notifications can only trigger actions of the application, not of the window.
+pub const INSPECT: &str = "inspect";
 
 type MakeMsg = fn() -> Msg;
 type MakeAppMsg = fn(Uuid) -> Msg;
@@ -93,6 +95,19 @@ pub fn install(app: &adw::Application, window: &adw::ApplicationWindow, model: &
     window.add_action(&sidebar);
     app.set_accels_for_action("win.toggle-sidebar", &["F9", "<Control>b"]);
     install_back(window, tx);
+
+    let inspect = gio::SimpleAction::new(INSPECT, Some(glib::VariantTy::STRING));
+    let (weak, tx) = (window.downgrade(), tx.clone());
+    inspect.connect_activate(move |_, uri| {
+        let path = uri
+            .and_then(glib::Variant::str)
+            .and_then(|uri| gio::File::for_uri(uri).path());
+        if let (Some(window), Some(path)) = (weak.upgrade(), path) {
+            window.present();
+            tx.send(Msg::FilesOffered(vec![path]));
+        }
+    });
+    app.add_action(&inspect);
 }
 
 /// Moves the radio mark in the sort menu.

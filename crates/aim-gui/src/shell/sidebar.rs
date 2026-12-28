@@ -14,6 +14,7 @@ use chrono::Local;
 use gtk4::prelude::*;
 use gtk4::{accessible, pango};
 use libadwaita as adw;
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 #[derive(Debug)]
@@ -25,6 +26,9 @@ pub struct Sidebar {
     recent: Accordion,
     recent_content: gtk4::Box,
     system: Accordion,
+    system_content: gtk4::Box,
+    /// The part of `system_content` that lists the system tools.
+    readiness: RefCell<gtk4::Box>,
     storage: gtk4::Label,
     tx: Tx,
 }
@@ -89,7 +93,8 @@ impl Sidebar {
             .build();
         let system_content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         system_content.append(&quick_actions(app));
-        system_content.append(&readiness(model, &storage));
+        let readiness = readiness(model, &storage);
+        system_content.append(&readiness);
 
         let section = |title: &str, content: &gtk4::Widget, section: SidebarSection| {
             let tx = tx.clone();
@@ -143,6 +148,8 @@ impl Sidebar {
             recent,
             recent_content,
             system,
+            system_content,
+            readiness: RefCell::new(readiness),
             storage,
             tx: tx.clone(),
         };
@@ -179,6 +186,19 @@ impl Sidebar {
         ] {
             accordion.sync(model.is_expanded(section));
         }
+    }
+
+    /// Shows which system tools were found by the latest check.
+    pub fn sync_system(&self, model: &Model) {
+        let old = self.readiness.borrow().clone();
+        // The label moves over to the new list.
+        if let Some(line) = self.storage.parent().and_downcast::<gtk4::Box>() {
+            line.remove(&self.storage);
+        }
+        let new = readiness(model, &self.storage);
+        self.system_content.remove(&old);
+        self.system_content.append(&new);
+        self.readiness.replace(new);
     }
 
     pub fn sync_recent(&self, model: &Model) {

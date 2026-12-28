@@ -1,22 +1,44 @@
-use crate::state::msg::{Msg, Tx};
-use crate::state::view_model::{display_path, format_bytes, tn};
+use crate::state::msg::{Msg, Tx, UnsavedEdits};
+use crate::state::view_model::{close_text, display_path, format_bytes, tn};
 use crate::widgets::{action_row, wrapped_label};
-use aim_core::i18n::t;
+use aim_core::i18n::{t, tf};
 use aim_core::model::LeftoverItem;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 /// Asks before quitting interrupts running installations.
-pub fn close_dialog(jobs: usize, tx: &Tx) -> adw::AlertDialog {
-    let dialog = destructive_dialog(
-        &t("close_title"),
-        &tn("close_body", jobs),
-        &t("btn_close_anyway"),
-    );
+pub fn close_dialog(jobs: usize, edits: UnsavedEdits, tx: &Tx) -> adw::AlertDialog {
+    let body = close_text(jobs, edits);
+    let dialog = destructive_dialog(&t("close_title"), &body, &t("btn_close_anyway"));
     let tx = tx.clone();
     dialog.connect_response(Some("confirm"), move |_, _| tx.send(Msg::CloseConfirmed));
+    dialog
+}
+
+/// Asks whether a downloaded update with another name is still the same app. Closing the dialog
+/// means no.
+pub fn rename_dialog(app: Uuid, name: &str, found: &str, tx: &Tx) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::builder()
+        .heading(tf("rename_title", &[("name", name)]))
+        .body(tf("rename_body", &[("name", name), ("found", found)]))
+        .build();
+    dialog.add_responses(&[
+        ("cancel", &t("btn_cancel")),
+        ("confirm", &t("btn_rename_upgrade")),
+    ]);
+    dialog.set_response_appearance("confirm", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    let tx = tx.clone();
+    dialog.connect_response(None, move |_, response| {
+        tx.send(Msg::RenameAnswered {
+            app,
+            same_app: response == "confirm",
+        });
+    });
     dialog
 }
 

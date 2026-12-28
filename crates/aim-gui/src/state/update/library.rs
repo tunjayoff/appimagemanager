@@ -6,24 +6,50 @@ use crate::state::draft::ProfileDraft;
 use crate::state::error_text::ErrorText;
 use crate::state::model::{AppEntry, Filter, Model, RecentFile, RootPage};
 use crate::state::msg::{Change, Effect};
+use crate::state::view_model::tn;
 use aim_core::i18n::{t, tf};
-use aim_core::model::{AppHealth, AppRecord};
+use aim_core::model::{AppHealth, AppRecord, SystemDiagnostics};
 use std::collections::HashMap;
 use uuid::Uuid;
 
 impl Model {
     pub(super) fn started(&mut self, out: &mut Out) {
         self.reload(out);
-        out.effect(Effect::DiscoverRecent);
+        self.discover_recent(out);
         if self.settings.watch_folder_enabled {
-            out.effect(Effect::Watch(Some(self.watch_dir())));
+            out.effect(Effect::Watch(self.watched_dir()));
+        }
+        match self.migration.take() {
+            None | Some(Ok(0)) => {}
+            Some(Ok(count)) => out.toast(tn("toast_migrated", count)),
+            Some(Err(e)) => out.error(t("toast_migration_failed"), e),
         }
     }
 
     pub(super) fn window_focused(&mut self, out: &mut Out) {
         if self.loaded {
             self.reload(out);
-            out.effect(Effect::DiscoverRecent);
+            self.discover_recent(out);
+            out.effect(Effect::Diagnose);
+        }
+    }
+
+    /// Installing e.g. Bubblewrap takes effect without a restart.
+    pub(super) fn diagnosed(&mut self, system: SystemDiagnostics, out: &mut Out) {
+        let tools = |system: &SystemDiagnostics| {
+            [
+                system.has_fuse2,
+                system.has_fuse3,
+                system.has_bwrap,
+                system.has_pkexec,
+                system.has_update_desktop_db,
+                system.has_icon_cache_tool,
+            ]
+        };
+        let changed = tools(&self.system) != tools(&system);
+        self.system = system;
+        if changed {
+            out.change(Change::System);
         }
     }
 
@@ -34,8 +60,9 @@ impl Model {
 
     pub(super) fn refresh(&mut self, out: &mut Out) {
         self.reload(out);
+        out.effect(Effect::Diagnose);
         match self.ui.page {
-            RootPage::Library => out.effect(Effect::DiscoverRecent),
+            RootPage::Library => self.discover_recent(out),
             RootPage::Maintenance => self.scan(out),
         }
     }
@@ -73,6 +100,7 @@ impl Model {
             match known.remove(&entry.record.id) {
                 Some(old) if old.record.updated_at == entry.record.updated_at => {
                     entry.update = old.update;
+                    entry.check_error = old.check_error;
                     entry.disk_usage = old.disk_usage;
                     changed |= old.record != entry.record || old.health != entry.health;
                 }
@@ -214,6 +242,7 @@ impl Model {
 
     pub(super) fn launch(&self, id: Uuid, out: &mut Out) {
         if self.jobs.busy(id).is_none()
+            && self.app(id).is_some_and(AppEntry::is_launchable)
             && let Some(record) = self.effective_record(id)
         {
             out.effect(Effect::Launch(Box::new(record)));

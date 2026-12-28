@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use tracing::info;
 use uuid::Uuid;
 
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 /// Selects the columns in the order that [`map_row`] expects.
 const SELECT_APPS: &str = "SELECT id, slug, name, version, comment, categories_json,
         install_mode_json, install_path, executable_path, bin_symlink, desktop_file, icon_name,
         installed_icons_json, source_sha256, file_size, update_info, custom_update_repo,
-        launch_profile_json, installed_at, updated_at, exec_args_json, exec_env_json
+        launch_profile_json, installed_at, updated_at, exec_args_json, exec_env_json,
+        recommended_qt_xcb
     FROM apps";
 
 /// How long to wait for another process that holds a database lock.
@@ -53,7 +54,13 @@ impl Database {
     }
 
     fn migrate(&mut self) -> Result<()> {
-        if schema_version(&self.conn)? >= CURRENT_SCHEMA_VERSION {
+        let current = schema_version(&self.conn)?;
+        if current > CURRENT_SCHEMA_VERSION {
+            return Err(AimError::Operation(format!(
+                "database schema version {current} is newer than supported version {CURRENT_SCHEMA_VERSION}; upgrade AppImage Manager to open this database"
+            )));
+        }
+        if current == CURRENT_SCHEMA_VERSION {
             return Ok(());
         }
         let txn = self
@@ -61,6 +68,14 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated while we waited for the write lock.
         let version = schema_version(&txn)?;
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(AimError::Operation(format!(
+                "database schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}; upgrade AppImage Manager to open this database"
+            )));
+        }
+        if version == CURRENT_SCHEMA_VERSION {
+            return Ok(());
+        }
 
         if version < 1 {
             info!("Initializing SQLite schema v1");
@@ -103,6 +118,15 @@ impl Database {
             )?;
             backfill_upstream_commands(&txn)?;
         }
+        if version < 3 {
+            info!("Migrating SQLite schema to v3");
+            txn.execute_batch(
+                "
+                ALTER TABLE apps ADD COLUMN recommended_qt_xcb INTEGER NOT NULL DEFAULT 0;
+                ",
+            )?;
+            backfill_recommended_qt_xcb(&txn)?;
+        }
 
         txn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         txn.commit()?;
@@ -133,13 +157,13 @@ impl Database {
                 install_path, executable_path, bin_symlink, desktop_file, icon_name,
                 installed_icons_json, source_sha256, file_size, update_info,
                 custom_update_repo, launch_profile_json, installed_at, updated_at,
-                exec_args_json, exec_env_json
+                exec_args_json, exec_env_json, recommended_qt_xcb
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19, ?20,
-                ?21, ?22
+                ?21, ?22, ?23
             )
             ON CONFLICT(id) DO UPDATE SET
                 slug = excluded.slug,
@@ -161,6 +185,7 @@ impl Database {
                 launch_profile_json = excluded.launch_profile_json,
                 exec_args_json = excluded.exec_args_json,
                 exec_env_json = excluded.exec_env_json,
+                recommended_qt_xcb = excluded.recommended_qt_xcb,
                 updated_at = excluded.updated_at
             ",
             params![
@@ -192,9 +217,30 @@ impl Database {
                 record.updated_at.to_rfc3339(),
                 exec_args_json,
                 exec_env_json,
+                record.recommended_qt_xcb,
             ],
         )?;
         Ok(())
+    }
+
+    /// Updates only the launch profile and custom update repository of an existing app record
+    /// without overwriting install paths, metadata, or `updated_at`.
+    pub fn update_launch_profile(
+        &self,
+        id: Uuid,
+        launch_profile: &LaunchProfile,
+        custom_update_repo: Option<&str>,
+    ) -> Result<bool> {
+        let launch_profile_json = serde_json::to_string(launch_profile)
+            .map_err(|e| AimError::Serialization(e.to_string()))?;
+        let affected = self.conn.execute(
+            "UPDATE apps
+             SET launch_profile_json = ?2,
+                 custom_update_repo = ?3
+             WHERE id = ?1",
+            params![id.to_string(), launch_profile_json, custom_update_repo],
+        )?;
+        Ok(affected > 0)
     }
 
     pub fn list_apps(&self) -> Result<Vec<AppRecord>> {
@@ -310,6 +356,23 @@ fn backfill_upstream_commands(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Seeds `recommended_qt_xcb` for pre-v3 rows that already had `force_qt_xcb` enabled.
+fn backfill_recommended_qt_xcb(conn: &Connection) -> Result<()> {
+    let entries: Vec<(String, String)> = conn
+        .prepare("SELECT id, launch_profile_json FROM apps")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, profile_json) in entries {
+        if serde_json::from_str::<LaunchProfile>(&profile_json).is_ok_and(|p| p.force_qt_xcb) {
+            conn.execute(
+                "UPDATE apps SET recommended_qt_xcb = 1 WHERE id = ?1",
+                params![id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Case-folds a name and treats the Turkish `I`/`ı` and `İ`/`i` pairs as one letter, so a name
 /// is found whichever keyboard layout or locale it was typed with.
 fn fold_name(name: &str) -> String {
@@ -327,18 +390,42 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
 
+    let slug: String = row.get(1)?;
+    let name: String = row.get(2)?;
+
     let categories_json: String = row.get(5)?;
     let categories: Vec<String> = serde_json::from_str(&categories_json).unwrap_or_default();
 
     let install_mode_json: String = row.get(6)?;
-    let install_mode: InstallMode =
-        serde_json::from_str(&install_mode_json).unwrap_or(InstallMode::Library);
+    let install_mode: InstallMode = serde_json::from_str(&install_mode_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt install_mode_json for app '{name}' ({slug}): {e}; inspect or delete this row in apps.db"
+                ),
+            )),
+        )
+    })?;
 
     let icons_json: String = row.get(12)?;
     let installed_icons: Vec<PathBuf> = serde_json::from_str(&icons_json).unwrap_or_default();
 
     let profile_json: String = row.get(17)?;
-    let launch_profile: LaunchProfile = serde_json::from_str(&profile_json).unwrap_or_default();
+    let launch_profile: LaunchProfile = serde_json::from_str(&profile_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            17,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt launch_profile_json for app '{name}' ({slug}): {e}; inspect or delete this row in apps.db"
+                ),
+            )),
+        )
+    })?;
 
     let exec_args_json: String = row.get(20)?;
     let exec_args: Vec<String> = serde_json::from_str(&exec_args_json).unwrap_or_default();
@@ -346,6 +433,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
     let exec_env_json: String = row.get(21)?;
     let exec_env: BTreeMap<String, String> =
         serde_json::from_str(&exec_env_json).unwrap_or_default();
+    let recommended_qt_xcb: bool = row.get(22)?;
 
     let installed_at_str: String = row.get(18)?;
     let installed_at = DateTime::parse_from_rfc3339(&installed_at_str)
@@ -359,8 +447,8 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
 
     Ok(AppRecord {
         id,
-        slug: row.get(1)?,
-        name: row.get(2)?,
+        slug,
+        name,
         version: row.get(3)?,
         comment: row.get(4)?,
         categories,
@@ -377,6 +465,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
         custom_update_repo: row.get(16)?,
         exec_args,
         exec_env,
+        recommended_qt_xcb,
         launch_profile,
         installed_at,
         updated_at,
@@ -440,18 +529,26 @@ mod tests {
             Some("/no/such.desktop".to_owned()),
             None,
         ];
-        for (n, desktop_file) in desktop_files.iter().enumerate() {
+        let profiles = [
+            "{\"extra_args\":[\"--mine\"],\"force_qt_xcb\":true}",
+            "{\"extra_args\":[\"--mine\"]}",
+            "{\"extra_args\":[\"--mine\"]}",
+        ];
+        for (n, (desktop_file, profile_json)) in
+            desktop_files.iter().zip(profiles.iter()).enumerate()
+        {
             let inserted = conn.execute(
                 "INSERT INTO apps (id, slug, name, version, install_mode_json, install_path,
                                    executable_path, desktop_file, launch_profile_json,
                                    installed_at, updated_at)
                  VALUES (?1, ?2, ?2, '1', '{\"type\":\"library\"}', '/x', '/x', ?3,
-                         '{\"extra_args\":[\"--mine\"]}', '2026-01-01T00:00:00Z',
+                         ?4, '2026-01-01T00:00:00Z',
                          '2026-01-01T00:00:00Z')",
                 params![
                     Uuid::from_u128(n as u128).to_string(),
                     format!("app{n}"),
-                    desktop_file
+                    desktop_file,
+                    profile_json
                 ],
             );
             assert_eq!(inserted.ok(), Some(1));
@@ -481,8 +578,106 @@ mod tests {
         );
         assert_eq!(apps[0].exec_args, ["--no-sandbox"]);
         assert_eq!(apps[0].exec_env.get("FOO").map(String::as_str), Some("bar"));
+        assert!(apps[0].recommended_qt_xcb);
         for app in &apps[1..] {
             assert!(app.exec_args.is_empty() && app.exec_env.is_empty());
+            assert!(!app.recommended_qt_xcb);
         }
+    }
+
+    #[test]
+    fn corrupt_mode_or_profile_json_fails_closed() {
+        let db = Database::open_in_memory().unwrap_or_else(|e| panic!("open: {e}"));
+        let id = Uuid::new_v4();
+        let inserted = db.conn.execute(
+            "INSERT INTO apps (id, slug, name, version, install_mode_json, install_path,
+                               executable_path, launch_profile_json, installed_at, updated_at)
+             VALUES (?1, 'demo', 'Demo', '1', '{\"type\":\"library\"}', '/x', '/x',
+                     '{\"sandbox\":{\"enabled\":true,\"allow_network\":\"bad\"}}',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![id.to_string()],
+        );
+        assert_eq!(inserted.ok(), Some(1));
+        let err = db
+            .get_by_id(id)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("Demo") && err.contains("demo"), "{err}");
+        assert!(matches!(db.list_apps(), Err(AimError::Database(_))));
+
+        // Fix profile, corrupt install_mode_json: must also fail closed rather than becoming Library.
+        let fixed = db.conn.execute(
+            "UPDATE apps SET launch_profile_json = '{}', install_mode_json = '{\"type\":\"future\"}' WHERE id = ?1",
+            params![id.to_string()],
+        );
+        assert_eq!(fixed.ok(), Some(1));
+        assert!(matches!(db.get_by_id(id), Err(AimError::Database(_))));
+    }
+
+    #[test]
+    fn newer_schema_version_is_rejected() {
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let path = tmp.path().join("future.db");
+        let db = Database::open(&path).unwrap_or_else(|e| panic!("open: {e}"));
+        assert!(
+            db.conn
+                .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+                .is_ok()
+        );
+        drop(db);
+        let reopened = Database::open(&path);
+        assert!(matches!(reopened, Err(AimError::Operation(_))));
+    }
+
+    #[test]
+    fn update_launch_profile_modifies_only_profile_and_repo() {
+        let db = Database::open_in_memory().unwrap_or_else(|e| panic!("open: {e}"));
+        let id = Uuid::new_v4();
+        let record = AppRecord {
+            id,
+            slug: "demo".into(),
+            name: "Demo".into(),
+            version: "2.0".into(),
+            comment: "desc".into(),
+            categories: vec!["Utility".into()],
+            install_mode: InstallMode::Library,
+            install_path: PathBuf::from("/lib/demo.AppImage"),
+            executable_path: PathBuf::from("/lib/demo.AppImage"),
+            bin_symlink: None,
+            desktop_file: None,
+            icon_name: None,
+            installed_icons: Vec::new(),
+            source_sha256: Some("abc".into()),
+            file_size: 42,
+            update_info: None,
+            custom_update_repo: None,
+            exec_args: vec!["--flag".into()],
+            exec_env: BTreeMap::new(),
+            recommended_qt_xcb: true,
+            launch_profile: LaunchProfile::default(),
+            installed_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert!(db.upsert_app(&record).is_ok());
+
+        let mut profile = LaunchProfile::default();
+        profile.sandbox.enabled = true;
+        profile.extra_args = vec!["--extra".into()];
+        let original_updated_at = record.updated_at;
+        let updated = db
+            .update_launch_profile(id, &profile, Some("owner/repo"))
+            .unwrap_or_else(|e| panic!("update: {e}"));
+        assert!(updated);
+
+        let loaded = db
+            .get_by_id(id)
+            .unwrap_or_else(|e| panic!("get: {e}"))
+            .unwrap_or_else(|| panic!("missing record"));
+        assert_eq!(loaded.launch_profile, profile);
+        assert_eq!(loaded.custom_update_repo.as_deref(), Some("owner/repo"));
+        assert_eq!(loaded.version, "2.0");
+        assert_eq!(loaded.updated_at, original_updated_at);
+        assert!(loaded.recommended_qt_xcb);
     }
 }

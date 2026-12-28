@@ -33,12 +33,15 @@ pub struct InstallDialog {
 impl InstallDialog {
     pub fn new(session: u64, model: &Model, tx: &Tx) -> Self {
         let nav = adw::NavigationView::new();
+        // The shell looks for this overlay, because the dialog covers the one in the window.
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&nav));
         let dialog = adw::Dialog::builder()
             .name(DIALOG_NAME)
             .title(t("install_title"))
             .content_width(560)
             .content_height(600)
-            .child(&nav)
+            .child(&toasts)
             .build();
         let sender = tx.clone();
         dialog.connect_closed(move |_| sender.send(Msg::InstallClosed(session)));

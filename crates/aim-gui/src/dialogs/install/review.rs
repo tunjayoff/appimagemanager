@@ -4,7 +4,9 @@ use crate::state::error_text::ErrorText;
 use crate::state::install::{ItemId, ItemStatus, QueueItem, UpgradeKind};
 use crate::state::model::Model;
 use crate::state::msg::{Msg, Tx};
-use crate::state::view_model::{display_path, format_bytes, install_action_label};
+use crate::state::view_model::{
+    display_path, format_bytes, install_action_label, install_block_text, superseded_text,
+};
 use crate::widgets::mode_picker::ModePicker;
 use crate::widgets::upgrade_card::upgrade_card;
 use crate::widgets::{
@@ -147,8 +149,13 @@ fn ready(
     content.append(&identity(meta));
     if let Some(expected) = model.mismatched_target(item) {
         content.append(&mismatch(item, meta, expected, tx));
-    } else if let Some(card) = upgrade_card(model, item) {
-        content.append(&card);
+    } else {
+        if let Some(reason) = blocking_reason(model, item, meta) {
+            content.append(&caution(&reason));
+        }
+        if let Some(card) = upgrade_card(model, item) {
+            content.append(&card);
+        }
     }
 
     let group = adw::PreferencesGroup::new();
@@ -205,6 +212,26 @@ fn identity(meta: &AppImageMetadata) -> gtk4::Box {
     identity.append(&embedded_icon(meta, 64));
     identity.append(&texts);
     identity
+}
+
+/// Why the file is not going to be installed although nothing is wrong with it.
+fn blocking_reason(model: &Model, item: &QueueItem, meta: &AppImageMetadata) -> Option<String> {
+    model
+        .install_block(item)
+        .map(|block| install_block_text(&block, meta))
+        .or_else(|| model.superseded_by(item).map(superseded_text))
+}
+
+fn caution(text: &str) -> gtk4::Box {
+    let card = gtk4::Box::builder()
+        .spacing(12)
+        .css_classes(["card", "notice", "caution"])
+        .build();
+    let icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
+    icon.add_css_class("warning");
+    card.append(&icon);
+    card.append(&wrapped_label(text, &[]));
+    card
 }
 
 /// The chosen file is a different app than the one being upgraded.

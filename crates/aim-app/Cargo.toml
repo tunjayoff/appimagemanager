@@ -48,7 +48,7 @@ Adds AppImages to the application menu, keeps them up to date, and removes them
 again, from a GTK window or from the command line. The name, icon, and version
 of a file are read without running it. Launch arguments, environment variables,
 and sandbox switches can be set for each app."""
-depends = "$auto, libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.5), policykit-1 | pkexec, desktop-file-utils, libgtk-3-bin | gtk-update-icon-cache"
+depends = "$auto, libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.5), pkexec | policykit-1, desktop-file-utils, gtk-update-icon-cache | libgtk-3-bin"
 recommends = "libfuse2t64 | libfuse2, bubblewrap"
 section = "utils"
 priority = "optional"

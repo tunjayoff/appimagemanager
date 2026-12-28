@@ -45,8 +45,11 @@ line without GTK:
 cargo build --release -p aim-app --no-default-features
 ```
 
-Optional at run time: `fuse2` to mount AppImages, `bubblewrap` for the sandbox, and PolicyKit
-(`pkexec`) for system-wide installs. `appimagemanager diagnostics` shows which of them were found.
+Optional at run time: `fuse2` (`/dev/fuse` and `libfuse.so.2`) to mount unextracted Type 2
+AppImages, `bubblewrap` for the sandbox, and PolicyKit (`pkexec`) for system-wide installs.
+`appimagemanager diagnostics` shows which of them were found. When FUSE2 is unavailable (including on
+systems that only have `fuse3`), unextracted AppImages automatically run with
+`APPIMAGE_EXTRACT_AND_RUN=1` so they still start without crashing on missing `libfuse.so.2`.
 
 ## Usage
 
@@ -94,8 +97,9 @@ inside the file.
 | `register` | Stays where it is; only the menu entry and command are created |
 
 In every mode the app gets a menu entry, its icons and a command: `~/.local/bin/<slug>`, or
-`/usr/local/bin/<slug>` for `system`. A command of the same name that belongs to another program is not
-overwritten. If an install fails halfway, the previous version is restored.
+`/usr/local/bin/<slug>` for `system`. Existing commands that belong to another program (including
+system commands on `PATH`) are not overwritten or shadowed. If an install fails halfway, the previous
+version is restored.
 
 ### Updates
 
@@ -139,7 +143,7 @@ Zsh does not search `~/.local`. After `make install-user`, add
 | `~/.local/share/appimage-manager/apps.db` | Installed apps and their launch settings (SQLite, WAL mode) |
 | `~/.local/share/appimage-manager/.aim.lock` | Lets only one process change apps at a time |
 | `~/.local/share/appimage-manager/sandboxes/<slug>/` | Home folder of a sandboxed app |
-| `~/.cache/appimage-manager/logs/<slug>.log` | Error output of an app's last start |
+| `~/.cache/appimage-manager/logs/<slug>.log` | `stdout` and `stderr` of an app's last start (unbounded while running, truncated on next launch) |
 | `~/.local/share/applications/appimagemanager-<slug>.desktop` | Menu entry |
 
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` are respected.

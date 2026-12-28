@@ -1,11 +1,14 @@
+use aim_core::appimage::elf::inspect_elf_header;
 use aim_core::appimage::inspect_appimage;
-use aim_core::integration::launcher::launch_app;
+use aim_core::integration::launcher::launch_app_with_env;
 use aim_core::model::{
-    APP_VERSION, AppRecord, InstallMode, LeftoverItem, LeftoverKind, UpdateStatus,
+    APP_VERSION, AppImageFormat, AppRecord, DefaultInstallMode, InstallMode, LeftoverItem,
+    LeftoverKind, ProgressEvent, ProgressStage, UpdateStatus,
 };
 use aim_core::ops::{
-    InstallOptions, check_app_health, check_app_update, download_update_asset, install_appimage,
-    remove_leftovers, remove_stale_downloads, scan_maintenance, uninstall_app,
+    InstallOptions, PurgeMode, check_app_health, check_app_update, download_update_asset,
+    find_user_data_leftovers, install_appimage, remove_leftovers_detailed, remove_stale_downloads,
+    scan_maintenance, uninstall_app_with_purge,
 };
 use aim_core::privilege::execute_manifest_as_root;
 use aim_core::{
@@ -61,9 +64,9 @@ enum Commands {
         /// Path(s) to .AppImage files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        /// Installation mode.
-        #[arg(short, long, value_enum, default_value_t = CliInstallMode::Library)]
-        mode: CliInstallMode,
+        /// Installation mode (defaults to your configured preference).
+        #[arg(short, long, value_enum)]
+        mode: Option<CliInstallMode>,
         /// Target directory when --mode custom is selected.
         #[arg(short, long)]
         dir: Option<PathBuf>,
@@ -92,6 +95,9 @@ enum Commands {
     Run {
         /// Slug, name, or UUID of the managed app.
         app: String,
+        /// Extra environment variables (KEY=VALUE) passed safely inside the sandbox.
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
         /// Extra arguments passed through to the application.
         #[arg(last = true)]
         args: Vec<String>,
@@ -103,10 +109,14 @@ enum Commands {
         /// Also remove matching user configuration/cache directories.
         #[arg(long)]
         purge_data: bool,
+        /// Confirm destructive operations (such as purging guessed XDG directories) without prompting.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Check for and optionally apply updates via GitHub Releases / embedded .upd_info.
     Update {
         /// Specific app slug/name/UUID (omit or pass --all to check all apps).
+        #[arg(conflicts_with = "all")]
         app: Option<String>,
         /// Check all managed applications.
         #[arg(long)]
@@ -129,6 +139,9 @@ enum Commands {
         /// With --clean, also remove system-wide items, which may belong to another user.
         #[arg(long, requires = "clean")]
         include_system: bool,
+        /// Confirm cleaning even when the database has no registered applications.
+        #[arg(short = 'y', long, requires = "clean")]
+        yes: bool,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -247,9 +260,56 @@ fn print_completions(shell: CompletionShell) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+const fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+/// Escapes all terminal control characters and Unicode bidi overrides in single-line output.
+fn sanitize_terminal(text: &str) -> String {
+    if !text.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || is_bidi_control(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Like [`sanitize_terminal`], preserving `\n` so multi-line error messages keep line breaks.
+fn sanitize_terminal_multiline(text: &str) -> String {
+    if !text
+        .chars()
+        .any(|c| (c.is_control() && c != '\n') || is_bidi_control(c))
+    {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if (c.is_control() && c != '\n') || is_bidi_control(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn sanitize_path(path: &Path) -> String {
+    sanitize_terminal(&path.to_string_lossy())
+}
+
 fn print_error(line: fmt::Arguments<'_>) {
     // There is nowhere left to report a failure to write to stderr.
-    let _ = writeln!(io::stderr(), "{line}");
+    let rendered = sanitize_terminal_multiline(&line.to_string());
+    let _ = writeln!(io::stderr(), "{rendered}");
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
@@ -289,7 +349,9 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
     let paths = AppPaths::resolve()?;
     paths.ensure_base_dirs()?;
     let db = Database::open(&paths.database_file)?;
-    let _ = migrate_v1_if_present(&paths, &db)?;
+    if let Err(e) = migrate_v1_if_present(&paths, &db) {
+        print_error(format_args!("Warning: {e}"));
+    }
     let settings = load_settings(&paths.settings_file)?;
     i18n::set_language_from_setting(&settings.language);
 
@@ -300,38 +362,43 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
             dir,
             json,
         } => {
+            let mode_explicit = mode.is_some();
+            let install_mode = resolve_install_mode(mode, dir, settings.default_install_mode)?;
+            let enable_default_sandbox =
+                settings.default_sandbox && collect_diagnostics().has_bwrap;
             let options = InstallOptions {
-                enable_default_sandbox: settings.default_sandbox,
-                ..InstallOptions::new(resolve_install_mode(mode, dir)?)
+                enable_default_sandbox,
+                ..InstallOptions::new(install_mode)
             };
-            return install_files(&paths, &db, &files, &options, json);
+            return install_files(&paths, &db, &files, &options, mode_explicit, json);
         }
         Commands::List { json, check_health } => list_apps(&db, json, check_health)?,
-        Commands::Info { target, json } => {
-            let path = PathBuf::from(&target);
-            if path.is_file() {
-                show_file_info(&path, json)?;
-            } else {
-                show_app_info(&find_app(&db, &target)?, json)?;
-            }
+        Commands::Info { target, json } => show_info(&db, &target, json)?,
+        Commands::Run { app, env, args } => {
+            let extra_env = parse_cli_env_vars(&env)?;
+            launch_app_with_env(&find_app(&db, &app)?, &paths, &args, &extra_env)?;
         }
-        Commands::Run { app, args } => launch_app(&find_app(&db, &app)?, &paths, &args)?,
-        Commands::Remove { app, purge_data } => {
+        Commands::Remove {
+            app,
+            purge_data,
+            yes,
+        } => {
             let record = find_app(&db, &app)?;
-            let res = uninstall_app(&paths, &db, &record, purge_data)?;
-            outln!("Removed '{}'", record.name);
+            let purge_mode = resolve_purge_mode(&paths, &record, purge_data, yes)?;
+            let res = uninstall_app_with_purge(&paths, &db, &record, purge_mode)?;
+            outln!("Removed '{}'", sanitize_terminal(&record.name));
             for path in res.removed_user_data {
-                outln!("Purged {}", path.display());
+                outln!("Purged {}", sanitize_path(&path));
             }
         }
         Commands::Update {
             app,
-            all,
+            all: _,
             check_only,
             force,
         } => {
             remove_stale_downloads(&paths);
-            let targets = match app.filter(|_| !all) {
+            let targets = match app {
                 Some(query) => vec![find_app(&db, &query)?],
                 None => db.list_apps()?,
             };
@@ -341,6 +408,7 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
             clean,
             include_unmarked,
             include_system,
+            yes,
             json,
         } => {
             let items = scan_maintenance(&paths, &db)?;
@@ -355,30 +423,70 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
             if !json {
                 print_leftovers(&items)?;
             }
-            let cleanup = clean_leftovers(&paths, &db, items, include_unmarked, include_system)?;
+            let cleanup = clean_leftovers(
+                &paths,
+                &db,
+                items,
+                CleanOptions {
+                    include_unmarked,
+                    include_system,
+                    yes,
+                    json,
+                },
+            )?;
             if json {
                 print_json(&cleanup)?;
             } else if !cleanup.found.is_empty() {
                 outln!("Removed {} item(s).", cleanup.removed_count);
+                if cleanup.skipped_in_use_count > 0 {
+                    outln!(
+                        "Skipped {} item(s) currently in use.",
+                        cleanup.skipped_in_use_count
+                    );
+                }
                 if cleanup.skipped_count > 0 {
                     outln!(
                         "Kept {} item(s) of uncertain origin or with app data. See --include-unmarked and --include-system.",
                         cleanup.skipped_count
                     );
                 }
+                if cleanup.failed_count > 0 {
+                    print_error(format_args!(
+                        "Failed to remove {} item(s).",
+                        cleanup.failed_count
+                    ));
+                }
+                if let Some(err) = &cleanup.error {
+                    print_error(format_args!("Privileged cleanup error: {err}"));
+                }
             }
-            return Ok(exit_code(cleanup.failed()));
+            return Ok(exit_code(
+                cleanup.failed_count + usize::from(cleanup.error.is_some()),
+            ));
         }
         Commands::Diagnostics { json } => {
             let diag = collect_diagnostics();
             if json {
                 print_json(&diag)?;
             } else {
-                outln!("OS:      {}", diag.os_pretty_name);
-                outln!("Kernel:  {} ({})", diag.kernel, diag.arch);
-                outln!("Session: {} ({})", diag.session_type, diag.desktop_env);
+                outln!("OS:      {}", sanitize_terminal(&diag.os_pretty_name));
+                outln!(
+                    "Kernel:  {} ({})",
+                    sanitize_terminal(&diag.kernel),
+                    diag.arch
+                );
+                outln!(
+                    "Session: {} ({})",
+                    sanitize_terminal(&diag.session_type),
+                    sanitize_terminal(&diag.desktop_env)
+                );
                 outln!("FUSE2:   {} | FUSE3: {}", diag.has_fuse2, diag.has_fuse3);
                 outln!("bwrap:   {} | pkexec: {}", diag.has_bwrap, diag.has_pkexec);
+                outln!(
+                    "Desktop: update-desktop-database={} | gtk-update-icon-cache={}",
+                    diag.has_update_desktop_db,
+                    diag.has_icon_cache_tool
+                );
             }
         }
         // Handled in `main` before any user state is touched.
@@ -392,18 +500,118 @@ fn find_app(db: &Database, query: &str) -> Result<AppRecord> {
         .ok_or_else(|| AimError::NotFound(query.to_owned()))
 }
 
-fn resolve_install_mode(mode: CliInstallMode, dir: Option<PathBuf>) -> Result<InstallMode> {
-    Ok(match mode {
-        CliInstallMode::Library => InstallMode::Library,
-        CliInstallMode::Extract => InstallMode::ExtractUser,
-        CliInstallMode::System => InstallMode::ExtractSystem,
-        CliInstallMode::Register => InstallMode::RegisterInPlace,
-        CliInstallMode::Custom => InstallMode::Custom {
-            dir: dir.ok_or_else(|| {
-                AimError::Operation("--dir <PATH> is required when using --mode custom".into())
-            })?,
-        },
-    })
+fn parse_cli_env_vars(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(AimError::Operation(format!(
+                "invalid --env value '{entry}': expected KEY=VALUE"
+            )));
+        };
+        parsed.push((key.to_owned(), value.to_owned()));
+    }
+    Ok(parsed)
+}
+
+fn confirm_prompt(question: &str) -> Result<bool> {
+    let mut stderr = io::stderr().lock();
+    write!(stderr, "{question} [y/N]: ")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn resolve_purge_mode(
+    paths: &AppPaths,
+    record: &AppRecord,
+    purge_data: bool,
+    yes: bool,
+) -> Result<PurgeMode> {
+    if !purge_data {
+        return Ok(PurgeMode::None);
+    }
+    let sandbox_home = paths.sandbox_home(&record.slug);
+    let xdg_candidates: Vec<PathBuf> = find_user_data_leftovers(paths, &record.name, &record.slug)
+        .into_iter()
+        .map(|item| item.path)
+        .filter(|path| *path != sandbox_home)
+        .collect();
+    if xdg_candidates.is_empty() || yes {
+        return Ok(PurgeMode::AllUserData);
+    }
+    if io::stdin().is_terminal() {
+        print_error(format_args!(
+            "The following XDG user data directories matched '{}' by name:",
+            record.name
+        ));
+        for path in &xdg_candidates {
+            print_error(format_args!("  {}", path.display()));
+        }
+        if confirm_prompt("Remove these user data directories as well?")? {
+            Ok(PurgeMode::AllUserData)
+        } else {
+            Ok(PurgeMode::SandboxOnly)
+        }
+    } else {
+        print_error(format_args!(
+            "Skipping name-matched XDG data directories in non-interactive mode (pass --yes to purge them):"
+        ));
+        for path in &xdg_candidates {
+            print_error(format_args!("  {}", path.display()));
+        }
+        Ok(PurgeMode::SandboxOnly)
+    }
+}
+
+fn resolve_install_mode(
+    mode: Option<CliInstallMode>,
+    dir: Option<PathBuf>,
+    default_mode: DefaultInstallMode,
+) -> Result<InstallMode> {
+    match (mode, dir) {
+        (Some(CliInstallMode::Custom), Some(dir)) => Ok(InstallMode::Custom { dir }),
+        (Some(CliInstallMode::Custom), None) => Err(AimError::Operation(
+            "--dir <PATH> is required when using --mode custom".into(),
+        )),
+        (_, Some(_)) => Err(AimError::Operation(
+            "--dir <PATH> can only be used with --mode custom".into(),
+        )),
+        (Some(CliInstallMode::Library), None) => Ok(InstallMode::Library),
+        (Some(CliInstallMode::Extract), None) => Ok(InstallMode::ExtractUser),
+        (Some(CliInstallMode::System), None) => Ok(InstallMode::ExtractSystem),
+        (Some(CliInstallMode::Register), None) => Ok(InstallMode::RegisterInPlace),
+        (None, None) => Ok(default_mode.to_install_mode()),
+    }
+}
+
+fn looks_like_appimage_path(target: &str) -> bool {
+    target.contains('/')
+        || target.starts_with('.')
+        || target.to_ascii_lowercase().ends_with(".appimage")
+}
+
+fn show_info(db: &Database, target: &str, json: bool) -> Result<()> {
+    let path = PathBuf::from(target);
+    if looks_like_appimage_path(target) {
+        if !path.is_file() {
+            return Err(AimError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("file not found: {}", path.display()),
+            )));
+        }
+        return show_file_info(&path, json);
+    }
+    if let Some(app) = db.find_by_query(target)? {
+        return show_app_info(&app, json);
+    }
+    if path.is_file() {
+        return show_file_info(&path, json);
+    }
+    Err(AimError::NotFound(target.to_owned()))
 }
 
 /// Installs every file, even after one of them fails.
@@ -412,12 +620,24 @@ fn install_files(
     db: &Database,
     files: &[PathBuf],
     options: &InstallOptions,
+    mode_explicit: bool,
     json: bool,
 ) -> Result<ExitCode> {
     let mut report = Vec::new();
     let mut failures = 0usize;
     for file in files {
-        let result = install_appimage(paths, db, file, options, |ev| {
+        let mut effective = options.clone();
+        if !mode_explicit
+            && effective.mode.is_extracted()
+            && inspect_elf_header(file).is_ok_and(|elf| elf.format == AppImageFormat::Type1Iso9660)
+        {
+            effective.mode = InstallMode::Library;
+            print_error(format_args!(
+                "Note: {} is a Type 1 AppImage and cannot be extracted; installing into the library instead.",
+                sanitize_path(file)
+            ));
+        }
+        let result = install_appimage(paths, db, file, &effective, |ev| {
             info!("[{:>3.0}%] {}", ev.fraction * 100.0, ev.message);
         });
         let source = ("source_file", file.to_string_lossy().into());
@@ -434,10 +654,10 @@ fn install_files(
                 } else {
                     outln!(
                         "{verb} {} v{} [{}] -> {}",
-                        res.record.name,
-                        res.record.version,
-                        res.record.install_mode,
-                        res.record.install_path.display()
+                        sanitize_terminal(&res.record.name),
+                        sanitize_terminal(&res.record.version),
+                        sanitize_terminal(&res.record.install_mode.to_string()),
+                        sanitize_path(&res.record.install_path)
                     );
                 }
             }
@@ -505,11 +725,11 @@ fn list_apps(db: &Database, json: bool, check_health: bool) -> Result<()> {
         };
         outln!(
             "{:<24} {:<14} {:<16} {:<10} {}",
-            app.slug,
-            app.version,
+            sanitize_terminal(&app.slug),
+            sanitize_terminal(&app.version),
             app.install_mode.as_key(),
             status,
-            app.install_path.display()
+            sanitize_path(&app.install_path)
         );
     }
     Ok(())
@@ -531,19 +751,19 @@ fn show_file_info(path: &Path, json: bool) -> Result<()> {
             "qt5_needs_xcb_fallback": meta.qt5_needs_xcb_fallback,
         }));
     }
-    outln!("Name:        {}", meta.name);
-    outln!("Slug:        {}", meta.slug);
+    outln!("Name:        {}", sanitize_terminal(&meta.name));
+    outln!("Slug:        {}", sanitize_terminal(&meta.slug));
     outln!(
         "Version:     {}",
-        meta.version.as_deref().unwrap_or("unknown")
+        sanitize_terminal(meta.version.as_deref().unwrap_or("unknown"))
     );
     outln!("Format:      {:?}", meta.format);
     outln!("Size:        {} bytes", meta.file_size);
-    outln!("SHA-256:     {}", meta.sha256);
+    outln!("SHA-256:     {}", sanitize_terminal(&meta.sha256));
     outln!("Icons:       {} embedded", meta.icons.len());
     outln!("Qt5 XCB:     {}", meta.qt5_needs_xcb_fallback);
     if let Some(upd) = meta.update_info {
-        outln!("Update Info: {upd}");
+        outln!("Update Info: {}", sanitize_terminal(&upd));
     }
     Ok(())
 }
@@ -558,20 +778,80 @@ fn show_app_info(app: &AppRecord, json: bool) -> Result<()> {
         "Missing files"
     };
     outln!("ID:          {}", app.id);
-    outln!("Name:        {}", app.name);
-    outln!("Slug:        {}", app.slug);
-    outln!("Version:     {}", app.version);
-    outln!("Mode:        {}", app.install_mode);
+    outln!("Name:        {}", sanitize_terminal(&app.name));
+    outln!("Slug:        {}", sanitize_terminal(&app.slug));
+    outln!("Version:     {}", sanitize_terminal(&app.version));
+    outln!(
+        "Mode:        {}",
+        sanitize_terminal(&app.install_mode.to_string())
+    );
     outln!("Health:      {health}");
-    outln!("InstallPath: {}", app.install_path.display());
+    outln!("InstallPath: {}", sanitize_path(&app.install_path));
     if let Some(desk) = &app.desktop_file {
-        outln!("DesktopFile: {}", desk.display());
+        outln!("DesktopFile: {}", sanitize_path(desk));
     }
     if let Some(sha) = &app.source_sha256 {
-        outln!("SHA-256:     {sha}");
+        outln!("SHA-256:     {}", sanitize_terminal(sha));
     }
     outln!("Sandbox:     {}", app.launch_profile.sandbox.enabled);
     Ok(())
+}
+
+struct CliProgress {
+    is_tty: bool,
+    last_stage: Option<ProgressStage>,
+    last_bucket: u8,
+    wrote_inline: bool,
+}
+
+impl CliProgress {
+    fn new() -> Self {
+        Self {
+            is_tty: io::stderr().is_terminal(),
+            last_stage: None,
+            last_bucket: u8::MAX,
+            wrote_inline: false,
+        }
+    }
+
+    fn report(&mut self, ev: &ProgressEvent) {
+        let fraction = ev.fraction.clamp(0.0, 1.0);
+        let pct = fraction * 100.0;
+        let msg = sanitize_terminal(&ev.message);
+        if ev.stage == ProgressStage::Download {
+            let bucket = u8::from(fraction >= 0.25)
+                + u8::from(fraction >= 0.50)
+                + u8::from(fraction >= 0.75)
+                + u8::from(fraction >= 1.0);
+            let stage_changed = self.last_stage != Some(ev.stage);
+            if self.is_tty {
+                if stage_changed || bucket != self.last_bucket || fraction >= 1.0 {
+                    let mut stderr = io::stderr().lock();
+                    let _ = write!(stderr, "\r  [{pct:>3.0}%] {msg}");
+                    let _ = stderr.flush();
+                    self.wrote_inline = true;
+                }
+            } else if stage_changed || bucket != self.last_bucket {
+                let _ = writeln!(io::stderr(), "  [{pct:>3.0}%] {msg}");
+            }
+            self.last_stage = Some(ev.stage);
+            self.last_bucket = bucket;
+            return;
+        }
+        if self.last_stage != Some(ev.stage) {
+            self.finish();
+            let _ = writeln!(io::stderr(), "  [{pct:>3.0}%] {msg}");
+            self.last_stage = Some(ev.stage);
+            self.last_bucket = u8::MAX;
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.wrote_inline {
+            let _ = writeln!(io::stderr());
+            self.wrote_inline = false;
+        }
+    }
 }
 
 /// Checks every app and applies the available updates, even after one of them fails.
@@ -582,31 +862,90 @@ fn update_apps(
     check_only: bool,
     force: bool,
 ) -> Result<ExitCode> {
+    if apps.is_empty() {
+        outln!("No managed AppImages to update.");
+        return Ok(ExitCode::SUCCESS);
+    }
     let rt = tokio::runtime::Runtime::new()?;
+    update_apps_with(
+        paths,
+        db,
+        apps,
+        check_only,
+        force,
+        |app| rt.block_on(check_app_update(app)),
+        |candidate, dest_dir, on_progress| {
+            rt.block_on(download_update_asset(candidate, dest_dir, on_progress))
+        },
+    )
+}
+
+fn update_apps_with<C, D>(
+    paths: &AppPaths,
+    db: &Database,
+    apps: &[AppRecord],
+    check_only: bool,
+    force: bool,
+    mut check_update: C,
+    mut download_asset: D,
+) -> Result<ExitCode>
+where
+    C: FnMut(&AppRecord) -> Result<UpdateStatus>,
+    D: FnMut(
+        &aim_core::model::UpdateCandidate,
+        &Path,
+        &mut dyn FnMut(ProgressEvent),
+    ) -> Result<PathBuf>,
+{
+    if apps.is_empty() {
+        outln!("No managed AppImages to update.");
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut failures = 0usize;
-    for app in apps {
-        let candidate = match rt.block_on(check_app_update(app)) {
+    for (idx, app) in apps.iter().enumerate() {
+        let candidate = match check_update(app) {
             Ok(UpdateStatus::NoSource) => {
-                outln!("No update source: {}", app.name);
+                outln!("No update source: {}", sanitize_terminal(&app.name));
                 continue;
             }
             Ok(UpdateStatus::UpToDate) => {
-                outln!("Up to date: {} {}", app.name, app.version);
+                outln!(
+                    "Up to date: {} {}",
+                    sanitize_terminal(&app.name),
+                    sanitize_terminal(&app.version)
+                );
                 continue;
             }
             Ok(UpdateStatus::Available(candidate)) => candidate,
+            Err(e @ AimError::RateLimited { .. }) => {
+                failures += 1;
+                print_error(format_args!(
+                    "Update check failed for {}: {e}",
+                    sanitize_terminal(&app.name)
+                ));
+                let skipped = apps.len().saturating_sub(idx + 1);
+                if skipped > 0 {
+                    print_error(format_args!(
+                        "Stopping remaining update checks due to GitHub API rate limit ({skipped} skipped)."
+                    ));
+                }
+                break;
+            }
             Err(e) => {
                 failures += 1;
-                print_error(format_args!("Update check failed for {}: {e}", app.name));
+                print_error(format_args!(
+                    "Update check failed for {}: {e}",
+                    sanitize_terminal(&app.name)
+                ));
                 continue;
             }
         };
         outln!(
             "Update available: {} {} -> {} ({})",
-            candidate.app_name,
-            candidate.current_version,
-            candidate.latest_version,
-            candidate.asset_name
+            sanitize_terminal(&candidate.app_name),
+            sanitize_terminal(&candidate.current_version),
+            sanitize_terminal(&candidate.latest_version),
+            sanitize_terminal(&candidate.asset_name)
         );
         if check_only {
             continue;
@@ -616,26 +955,35 @@ fn update_apps(
             force_target: force,
             ..InstallOptions::for_upgrade(app)
         };
-        let result = rt
-            .block_on(download_update_asset(
-                &candidate,
-                &paths.downloads_dir(),
-                |_| {},
-            ))
-            .and_then(|file| {
-                let result = install_appimage(paths, db, &file, &options, |_| {});
-                let _ = std::fs::remove_file(&file);
-                result
+        let mut progress = CliProgress::new();
+        let result = {
+            let mut on_download = |ev: ProgressEvent| progress.report(&ev);
+            download_asset(&candidate, &paths.downloads_dir(), &mut on_download)
+        }
+        .and_then(|file| {
+            let result = install_appimage(paths, db, &file, &options, |ev| {
+                progress.report(&ev);
             });
+            let _ = std::fs::remove_file(&file);
+            result
+        });
+        progress.finish();
         match result {
-            Ok(res) => outln!("Updated {} to v{}", res.record.name, res.record.version),
+            Ok(res) => outln!(
+                "Updated {} to v{}",
+                sanitize_terminal(&res.record.name),
+                sanitize_terminal(&res.record.version)
+            ),
             Err(e) => {
                 failures += 1;
-                print_error(format_args!("Update failed for {}: {e}", app.name));
+                print_error(format_args!(
+                    "Update failed for {}: {e}",
+                    sanitize_terminal(&app.name)
+                ));
                 if matches!(e, AimError::AppMismatch { .. }) {
                     print_error(format_args!(
                         "If the app was renamed, run: appimagemanager update {} --force",
-                        app.slug
+                        sanitize_terminal(&app.slug)
                     ));
                 }
             }
@@ -657,8 +1005,8 @@ fn print_leftovers(items: &[LeftoverItem]) -> Result<()> {
         outln!(
             "[{:?}] {} ({}){note}",
             item.kind,
-            item.label,
-            item.path.display()
+            sanitize_terminal(&item.label),
+            sanitize_path(&item.path)
         );
     }
     Ok(())
@@ -668,18 +1016,24 @@ fn print_leftovers(items: &[LeftoverItem]) -> Result<()> {
 #[derive(Debug, Serialize)]
 struct CleanupReport {
     found: Vec<LeftoverItem>,
+    removed: Vec<PathBuf>,
+    skipped_in_use: Vec<PathBuf>,
+    failed: Vec<PathBuf>,
     removed_count: usize,
     /// Items that need an explicit `--include-…` option.
     skipped_count: usize,
+    skipped_in_use_count: usize,
+    failed_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
-impl CleanupReport {
-    /// Items that were selected but could not be removed.
-    fn failed(&self) -> usize {
-        self.found
-            .len()
-            .saturating_sub(self.removed_count + self.skipped_count)
-    }
+#[derive(Debug, Clone, Copy)]
+struct CleanOptions {
+    include_unmarked: bool,
+    include_system: bool,
+    yes: bool,
+    json: bool,
 }
 
 /// Removes the certain leftovers, plus the uncertain ones that the user opted into.
@@ -687,8 +1041,7 @@ fn clean_leftovers(
     paths: &AppPaths,
     db: &Database,
     found: Vec<LeftoverItem>,
-    include_unmarked: bool,
-    include_system: bool,
+    opts: CleanOptions,
 ) -> Result<CleanupReport> {
     let selected: Vec<LeftoverItem> = found
         .iter()
@@ -697,18 +1050,168 @@ fn clean_leftovers(
                 item.kind,
                 LeftoverKind::MarkedInstallDir | LeftoverKind::OrphanDesktopFile
             );
-            (known_origin || include_unmarked) && (!item.may_belong_to_other_user || include_system)
+            (known_origin || opts.include_unmarked)
+                && (!item.may_belong_to_other_user || opts.include_system)
         })
         .cloned()
         .collect();
-    let removed_count = if selected.is_empty() {
-        0
+
+    if !selected.is_empty() && !opts.yes && db.list_apps()?.is_empty() {
+        if !opts.json && io::stdin().is_terminal() {
+            print_error(format_args!(
+                "Warning: the database has no registered apps. Cleaning would delete {} detected item(s).",
+                selected.len()
+            ));
+            if !confirm_prompt("Continue cleaning anyway?")? {
+                return Err(AimError::Operation(
+                    "cleaning cancelled because the database has no registered apps".into(),
+                ));
+            }
+        } else {
+            return Err(AimError::Operation(
+                "database has no registered apps; refusing to clean without --yes to prevent accidental data loss".into(),
+            ));
+        }
+    }
+
+    let outcome = if selected.is_empty() {
+        aim_core::ops::LeftoverRemovalOutcome::default()
     } else {
-        remove_leftovers(paths, db, &selected)?
+        remove_leftovers_detailed(paths, db, &selected)?
     };
     Ok(CleanupReport {
-        removed_count,
+        removed_count: outcome.removed.len(),
         skipped_count: found.len() - selected.len(),
+        skipped_in_use_count: outcome.skipped_in_use.len(),
+        failed_count: outcome.failed.len(),
+        removed: outcome.removed,
+        skipped_in_use: outcome.skipped_in_use,
+        failed: outcome.failed,
+        error: outcome.privileged_error,
         found,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_escapes_control_and_bidi_chars_preserving_utf8() {
+        let evil = "Good\x1b]0;OWNED\x07\nLine\u{009b}31m\u{202E}App";
+        let clean = sanitize_terminal(evil);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\u{009b}'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.contains("Good"));
+        assert!(clean.contains("App"));
+
+        assert_eq!(sanitize_terminal("Işık İzle 2.0"), "Işık İzle 2.0");
+        assert_eq!(
+            sanitize_terminal_multiline("Line 1\nLine 2\x1b[31m"),
+            "Line 1\nLine 2\\u{1b}[31m"
+        );
+    }
+
+    #[test]
+    fn resolve_install_mode_uses_default_and_rejects_dir_mismatch() {
+        assert_eq!(
+            resolve_install_mode(None, None, DefaultInstallMode::ExtractUser).ok(),
+            Some(InstallMode::ExtractUser)
+        );
+        assert_eq!(
+            resolve_install_mode(
+                Some(CliInstallMode::Custom),
+                Some(PathBuf::from("/tmp/apps")),
+                DefaultInstallMode::Library
+            )
+            .ok(),
+            Some(InstallMode::Custom {
+                dir: PathBuf::from("/tmp/apps"),
+            })
+        );
+        assert!(
+            resolve_install_mode(
+                Some(CliInstallMode::Library),
+                Some(PathBuf::from("/tmp/apps")),
+                DefaultInstallMode::Library
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_install_mode(
+                None,
+                Some(PathBuf::from("/tmp/apps")),
+                DefaultInstallMode::Library
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_install_mode(
+                Some(CliInstallMode::Custom),
+                None,
+                DefaultInstallMode::Library
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn update_apps_stops_after_rate_limit() {
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let paths = AppPaths::from_roots(
+            tmp.path().to_path_buf(),
+            &tmp.path().join("cfg"),
+            &tmp.path().join("data"),
+            &tmp.path().join("cache"),
+        );
+        paths
+            .ensure_base_dirs()
+            .unwrap_or_else(|e| panic!("dirs: {e}"));
+        let db = Database::open(&paths.database_file).unwrap_or_else(|e| panic!("db: {e}"));
+        let mut elf = [0u8; 64];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4..7].copy_from_slice(&[2, 1, 1]);
+        elf[8..11].copy_from_slice(b"AI\x01");
+        elf[40..48].copy_from_slice(&64u64.to_le_bytes());
+
+        for name in ["First.AppImage", "Second.AppImage", "Third.AppImage"] {
+            let file = tmp.path().join(name);
+            std::fs::write(&file, elf).unwrap_or_else(|e| panic!("write {name}: {e}"));
+            install_appimage(
+                &paths,
+                &db,
+                &file,
+                &InstallOptions::new(InstallMode::Library),
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("install {name}: {e}"));
+        }
+        let apps = db.list_apps().unwrap_or_else(|e| panic!("list: {e}"));
+        assert_eq!(apps.len(), 3);
+        let mut checked = 0usize;
+        let code = update_apps_with(
+            &paths,
+            &db,
+            &apps,
+            true,
+            false,
+            |_| {
+                checked += 1;
+                Err(AimError::RateLimited {
+                    repo: "owner/repo".into(),
+                    retry_after_secs: Some(60),
+                })
+            },
+            |_, _, _| unreachable!("check_only never downloads"),
+        )
+        .unwrap_or_else(|e| panic!("update_apps_with: {e}"));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            checked, 1,
+            "must stop checking remaining apps on RateLimited"
+        );
+    }
 }

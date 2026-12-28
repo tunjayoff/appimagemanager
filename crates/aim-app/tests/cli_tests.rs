@@ -263,16 +263,23 @@ fn scan_clean_json_prints_only_a_report() {
             .and_then(|n| usize::try_from(n).ok())
     };
 
-    let out = sandbox.run(&["scan", "--clean", "--json"]);
+    // With an empty database, `scan --clean` refuses to auto-delete unless `--yes` is passed.
+    let refused = sandbox.run(&["scan", "--clean", "--json"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(marked.exists(), "empty DB guard must protect marked dirs");
+
+    let out = sandbox.run(&["scan", "--clean", "--yes", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let report = json(&out);
     assert_eq!(own(&report), 2, "{report}");
     assert_eq!(report["removed_count"], 1);
+    assert_eq!(report["failed_count"], 0);
+    assert_eq!(report["skipped_in_use_count"], 0);
     assert_eq!(skipped(&report), total(&report).map(|n| n - 1));
     assert!(!marked.exists());
     assert!(private.exists(), "app data needs an explicit opt-in");
 
-    let out = sandbox.run(&["scan", "--clean", "--include-unmarked", "--json"]);
+    let out = sandbox.run(&["scan", "--clean", "--include-unmarked", "--yes", "--json"]);
     assert_eq!(json(&out)["removed_count"], 1);
     assert!(!private.exists());
 
@@ -454,4 +461,339 @@ fn completions_survive_a_closed_pipe() {
     };
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
+fn remove_purge_data_non_tty_only_purges_sandbox_unless_yes() {
+    let sandbox = Sandbox::new();
+    let appimage = sandbox.tmp.path().join("Demo.AppImage");
+    write_type1_appimage(&appimage);
+
+    assert!(sandbox.run(&["install", "Demo.AppImage"]).status.success());
+    let home = sandbox.tmp.path().join("home");
+    let sandbox_dir = home.join(".local/share/appimage-manager/sandboxes/demo");
+    let xdg_cfg_dir = home.join(".config/demo");
+    assert!(std::fs::create_dir_all(&sandbox_dir).is_ok());
+    assert!(std::fs::write(sandbox_dir.join("state"), "1").is_ok());
+    assert!(std::fs::create_dir_all(&xdg_cfg_dir).is_ok());
+    assert!(std::fs::write(xdg_cfg_dir.join("prefs"), "keep").is_ok());
+
+    // Non-interactive without --yes: purges only sandbox_home, keeps name-matched XDG config dir.
+    let out = sandbox.run(&["remove", "demo", "--purge-data"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!sandbox_dir.exists());
+    assert!(
+        xdg_cfg_dir.exists(),
+        "non-TTY remove --purge-data without --yes must not delete guessed XDG dirs"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+
+    // Re-install and pass --yes: both sandbox_home and matched XDG config dir are purged.
+    assert!(sandbox.run(&["install", "Demo.AppImage"]).status.success());
+    assert!(std::fs::create_dir_all(&sandbox_dir).is_ok());
+    let out = sandbox.run(&["remove", "demo", "--purge-data", "--yes"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!sandbox_dir.exists());
+    assert!(!xdg_cfg_dir.exists());
+}
+
+#[test]
+fn run_accepts_env_flags_before_passthrough_and_rejects_malformed_env() {
+    let sandbox = Sandbox::new();
+    let bad = sandbox.run(&["run", "--env", "NO_EQUALS", "ghost", "--", "--flag"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("expected KEY=VALUE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // Valid --env syntax reaches app lookup (not clap usage error 2).
+    let missing = sandbox.run(&["run", "--env", "MODE=private", "ghost", "--", "--new"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("ghost"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
+fn install_uses_default_mode_and_gates_default_sandbox_on_bwrap() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let cfg_dir = sandbox.tmp.path().join("home/.config/appimage-manager");
+    assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
+    assert!(
+        std::fs::write(
+            cfg_dir.join("settings.toml"),
+            "default_install_mode = \"register_in_place\"\ndefault_sandbox = true\n"
+        )
+        .is_ok()
+    );
+
+    let first = sandbox.tmp.path().join("First.AppImage");
+    write_type1_appimage(&first);
+
+    // Without bwrap in PATH: default_install_mode is applied, but default_sandbox stays disabled.
+    let empty_bin = sandbox.tmp.path().join("empty-bin");
+    assert!(std::fs::create_dir_all(&empty_bin).is_ok());
+    let out = sandbox
+        .command()
+        .env("PATH", &empty_bin)
+        .args(["install", "First.AppImage", "--json"])
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => panic!("install without bwrap: {e}"),
+    };
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = json(&out);
+    assert_eq!(report[0]["install_mode"]["type"], "register_in_place");
+    assert_eq!(report[0]["launch_profile"]["sandbox"]["enabled"], false);
+
+    // With bwrap available in PATH: default_sandbox is enabled on new installs.
+    let fake_bin = sandbox.tmp.path().join("fake-bin");
+    assert!(std::fs::create_dir_all(&fake_bin).is_ok());
+    let fake_bwrap = fake_bin.join("bwrap");
+    assert!(std::fs::write(&fake_bwrap, "#!/bin/sh\nexit 0\n").is_ok());
+    assert!(std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).is_ok());
+
+    let second = sandbox.tmp.path().join("Second.AppImage");
+    write_type1_appimage(&second);
+    let out = sandbox
+        .command()
+        .env("PATH", &fake_bin)
+        .args(["install", "Second.AppImage", "--json"])
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => panic!("install with bwrap: {e}"),
+    };
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = json(&out);
+    assert_eq!(report[0]["install_mode"]["type"], "register_in_place");
+    assert_eq!(report[0]["launch_profile"]["sandbox"]["enabled"], true);
+}
+
+#[test]
+fn install_rejects_dir_unless_mode_is_custom() {
+    let sandbox = Sandbox::new();
+    write_type1_appimage(&sandbox.tmp.path().join("Demo.AppImage"));
+    let custom_dir = sandbox.tmp.path().join("custom");
+    assert!(std::fs::create_dir_all(&custom_dir).is_ok());
+    let dir_str = custom_dir.to_string_lossy().into_owned();
+
+    // --dir without --mode custom must fail explicitly instead of silently falling back.
+    for args in [
+        vec!["install", "Demo.AppImage", "--dir", &dir_str],
+        vec![
+            "install",
+            "Demo.AppImage",
+            "--mode",
+            "library",
+            "--dir",
+            &dir_str,
+        ],
+    ] {
+        let out = sandbox.run(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--mode custom"), "stderr: {stderr}");
+    }
+
+    // --mode custom without --dir must also fail explicitly.
+    let out = sandbox.run(&["install", "Demo.AppImage", "--mode", "custom"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--dir"));
+}
+
+#[test]
+fn update_conflicts_app_with_all_and_reports_empty_library() {
+    let sandbox = Sandbox::new();
+    let conflict = sandbox.run(&["update", "demo", "--all"]);
+    assert_eq!(
+        conflict.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
+    let empty = sandbox.run(&["update"]);
+    assert!(
+        empty.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&empty.stdout);
+    assert!(
+        stdout.contains("No managed AppImages to update."),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn info_distinguishes_installed_apps_from_files_and_missing_paths() {
+    let sandbox = Sandbox::new();
+    write_type1_appimage(&sandbox.tmp.path().join("Demo.AppImage"));
+    assert!(sandbox.run(&["install", "Demo.AppImage"]).status.success());
+
+    // A random non-AppImage file named `demo` in CWD must NOT shadow installed app `demo`.
+    assert!(std::fs::write(sandbox.tmp.path().join("demo"), "plain text").is_ok());
+    let installed_info = sandbox.run(&["info", "demo"]);
+    assert!(
+        installed_info.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&installed_info.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&installed_info.stdout);
+    assert!(stdout.contains("ID:"), "stdout: {stdout}");
+    assert!(stdout.contains("Slug:        demo"), "stdout: {stdout}");
+
+    // Explicit path `./demo` inspects the file instead of the installed app.
+    let explicit_file = sandbox.run(&["info", "./demo"]);
+    assert_eq!(explicit_file.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&explicit_file.stderr).contains("invalid AppImage"),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit_file.stderr)
+    );
+
+    // Missing file paths report file-not-found rather than "application not found".
+    for missing in ["./missing.AppImage", "missing.AppImage"] {
+        let out = sandbox.run(&["info", missing]);
+        assert_eq!(out.status.code(), Some(1), "{missing}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("file not found"),
+            "{missing} stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("application not found"),
+            "{missing} stderr: {stderr}"
+        );
+    }
+
+    // Existing .AppImage file is inspected directly.
+    let file_info = sandbox.run(&["info", "Demo.AppImage"]);
+    assert!(file_info.status.success());
+    assert!(String::from_utf8_lossy(&file_info.stdout).contains("Type1Iso9660"));
+}
+
+#[test]
+fn human_cli_output_escapes_terminal_sequences_while_json_stays_intact() {
+    let sandbox = Sandbox::new();
+    let evil_name = "Evil\x1b]0;OWNED\x07App.AppImage";
+    let evil_path = sandbox.tmp.path().join(evil_name);
+    write_type1_appimage(&evil_path);
+
+    let info_human = sandbox.run(&["info", evil_name]);
+    assert!(
+        info_human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&info_human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&info_human.stdout);
+    assert!(!stdout.contains('\x1b'), "raw ESC leaked: {stdout:?}");
+    assert!(!stdout.contains('\x07'), "raw BEL leaked: {stdout:?}");
+    assert!(stdout.contains("Evil") && stdout.contains("App"));
+
+    let info_json = sandbox.run(&["info", evil_name, "--json"]);
+    assert!(info_json.status.success());
+    let parsed = json(&info_json);
+    assert_eq!(parsed["name"], "Evil\x1b]0;OWNED\x07App");
+
+    // Installing and listing in human-readable mode must also never leak raw ESC/BEL.
+    let installed = sandbox.run(&["install", evil_name]);
+    assert!(
+        installed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let inst_out = String::from_utf8_lossy(&installed.stdout);
+    assert!(!inst_out.contains('\x1b'), "raw ESC leaked: {inst_out:?}");
+    assert!(!inst_out.contains('\x07'), "raw BEL leaked: {inst_out:?}");
+
+    let list_out = sandbox.run(&["list"]);
+    assert!(list_out.status.success());
+    let list_text = String::from_utf8_lossy(&list_out.stdout);
+    assert!(!list_text.contains('\x1b'), "raw ESC leaked: {list_text:?}");
+    assert!(!list_text.contains('\x07'), "raw BEL leaked: {list_text:?}");
+}
+
+#[test]
+fn diagnostics_text_reports_desktop_and_icon_cache_tools() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["diagnostics"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("update-desktop-database="),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("gtk-update-icon-cache="),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn install_falls_back_to_library_for_type1_when_default_mode_is_extract() {
+    let sandbox = Sandbox::new();
+    let cfg_dir = sandbox.tmp.path().join("home/.config/appimage-manager");
+    assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
+    assert!(
+        std::fs::write(
+            cfg_dir.join("settings.toml"),
+            "default_install_mode = \"extract_user\"\n"
+        )
+        .is_ok()
+    );
+
+    write_type1_appimage(&sandbox.tmp.path().join("Legacy.AppImage"));
+
+    // Without explicit --mode, a Type 1 AppImage falls back to Library with a notice.
+    let out = sandbox.run(&["install", "Legacy.AppImage", "--json"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = json(&out);
+    assert_eq!(report[0]["install_mode"]["type"], "library");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Type 1 AppImage"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Explicit --mode extract still rejects Type 1 AppImages.
+    let explicit = sandbox.run(&["install", "--mode", "extract", "Legacy.AppImage"]);
+    assert_eq!(explicit.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&explicit.stderr).contains("unsupported AppImage format"),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
 }

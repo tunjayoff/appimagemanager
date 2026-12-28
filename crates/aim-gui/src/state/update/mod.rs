@@ -11,7 +11,7 @@ mod settings;
 mod sidebar;
 mod updates;
 
-pub use install::install_summary;
+pub use install::{file_name, install_summary};
 
 use super::error_text::ErrorText;
 use super::model::Model;
@@ -79,6 +79,7 @@ impl Model {
             Msg::AppsLoaded(seq, result) => self.apps_loaded(seq, result, out),
             Msg::DiskMeasured(sizes) => self.disk_measured(&sizes, out),
             Msg::RecentFound(files) => self.recent_found(files, out),
+            Msg::Diagnosed(system) => self.diagnosed(*system, out),
 
             Msg::ShowPage(page) => self.show_page(page, out),
             Msg::OpenApp(id) => self.open_app(id, out),
@@ -113,7 +114,7 @@ impl Model {
             Msg::Drag(info) => self.drag(info, out),
             Msg::FilesOffered(paths) => self.offer_files(paths, None, out),
             Msg::UpgradeFileChosen(id, path) => self.offer_files(vec![path], Some(id), out),
-            Msg::WatchDetected(path) => install::watch_detected(path, out),
+            Msg::WatchDetected(path) => self.watch_detected(path, out),
             Msg::WatchFailed(e) => out.error(t("toast_watch_failed"), e),
 
             Msg::Inspected(id, result) => self.inspected(id, result, out),
@@ -133,6 +134,7 @@ impl Model {
 
             Msg::JobProgress(id, event) => self.job_progress(id, &event, out),
             Msg::JobDone(id, outcome) => self.job_done(id, outcome, out),
+            Msg::CancelJob(id) => self.cancel_job(id, out),
 
             Msg::CheckAllUpdates { silent } => self.check_all_updates(silent, out),
             Msg::CheckUpdate(id) => self.check_update(id, out),
@@ -141,6 +143,7 @@ impl Model {
                 self.enqueue_update(id, out);
             }
             Msg::UpdateAll => self.update_all(out),
+            Msg::RenameAnswered { app, same_app } => self.rename_answered(app, same_app, out),
 
             Msg::EditProfile(id, edit) => self.edit_profile(id, edit, out),
             Msg::FlushProfile(id, rev) => self.flush_profile(id, rev, out),
@@ -194,7 +197,7 @@ impl Model {
             }
             Msg::ShowDetails { heading, body } => out.change(Change::ShowDetails { heading, body }),
             Msg::CloseRequested => self.close_requested(out),
-            Msg::CloseConfirmed => self.begin_close(out),
+            Msg::CloseConfirmed => self.close_confirmed(out),
         }
     }
 }

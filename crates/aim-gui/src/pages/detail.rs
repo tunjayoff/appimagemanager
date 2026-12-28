@@ -1,10 +1,10 @@
 use crate::state::model::{AppEntry, Busy, Model, UpdateState};
-use crate::state::msg::{EnvFocus, Msg, ProfileEdit, SandboxSwitch, Tx};
+use crate::state::msg::{EnvFocus, JobId, Msg, ProfileEdit, SandboxSwitch, Tx};
 use crate::state::view_model::{
     IconSource, app_summary, busy_status, command_preview, display_path, display_version,
-    embedded_source, format_bytes, format_date, missing_parts, mode_label,
+    embedded_source, format_bytes, format_date, missing_parts, mode_label, update_status,
 };
-use crate::widgets::args_row::{ArgsRow, set_error};
+use crate::widgets::args_row::{ArgsRow, link_error, set_field_error};
 use crate::widgets::command_preview::CommandPreview;
 use crate::widgets::env_editor::EnvEditor;
 use crate::widgets::path_list_editor::PathListEditor;
@@ -18,6 +18,8 @@ use gtk4::gio;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use uuid::Uuid;
 
 /// Longer notes are cut; the full text is one click away on GitHub.
@@ -28,6 +30,9 @@ const MAX_NOTES_CHARS: usize = 8_000;
 pub struct DetailPage {
     pub id: Uuid,
     pub page: adw::NavigationPage,
+    menu: gtk4::MenuButton,
+    /// Whether `menu` was built for a busy app.
+    menu_busy: bool,
     body: adw::Bin,
     sections: Option<Sections>,
     tx: Tx,
@@ -59,7 +64,8 @@ impl DetailPage {
         let header = adw::HeaderBar::new();
         // The name is already in the page itself.
         header.set_show_title(false);
-        header.pack_end(&page_menu(id));
+        let menu = page_menu(id);
+        header.pack_end(&menu);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&body));
@@ -72,6 +78,8 @@ impl DetailPage {
         let mut detail = Self {
             id,
             page,
+            menu,
+            menu_busy: false,
             body,
             sections: None,
             tx: tx.clone(),
@@ -117,11 +125,18 @@ impl DetailPage {
             self.rebuild(model);
             return;
         }
+        let busy = model.jobs.busy(self.id);
+        if self.menu_busy != busy.is_some() {
+            self.menu_busy = busy.is_some();
+            self.menu
+                .set_menu_model(Some(&menu_model(self.id, self.menu_busy)));
+        }
         let Some(sections) = &mut self.sections else {
             return;
         };
-        let busy = model.jobs.busy(self.id);
-        sections.launch.set_sensitive(busy.is_none());
+        sections
+            .launch
+            .set_sensitive(busy.is_none() && app.is_launchable());
         sections.uninstall.set_sensitive(busy.is_none());
         sections.summary.set_label(&hero_summary(&app.record));
         sections.size.set_subtitle(&size_text(app));
@@ -139,7 +154,8 @@ impl DetailPage {
                 "btn_repair_from_file"
             }));
         }
-        sections.updates.sync(app, busy);
+        let cancellable = model.jobs.cancellable(self.id);
+        sections.updates.sync(app, busy, cancellable);
     }
 
     pub fn sync_draft(&self, model: &Model) {
@@ -273,6 +289,17 @@ impl Sections {
 }
 
 fn page_menu(id: Uuid) -> gtk4::MenuButton {
+    let button = gtk4::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text(t("menu_more"))
+        .menu_model(&menu_model(id, false))
+        .build();
+    crate::widgets::set_accessible_label(&button, &t("menu_more"));
+    button
+}
+
+/// Like the menu of the cards in the library, it leaves out what a busy app does not allow.
+fn menu_model(id: Uuid, busy: bool) -> gio::Menu {
     let target = id.to_string().to_variant();
     let item = |label: &str, action: &str| {
         let item = gio::MenuItem::new(Some(&t(label)), None);
@@ -281,21 +308,19 @@ fn page_menu(id: Uuid) -> gtk4::MenuButton {
     };
     let main = gio::Menu::new();
     main.append_item(&item("btn_open_folder", "win.app-folder"));
-    main.append_item(&item("btn_upgrade_from_file", "win.app-upgrade-file"));
-    main.append_item(&item("btn_check_update", "win.app-check-update"));
+    if !busy {
+        main.append_item(&item("btn_upgrade_from_file", "win.app-upgrade-file"));
+        main.append_item(&item("btn_check_update", "win.app-check-update"));
+    }
     main.append_item(&item("btn_reset_profile", "win.app-reset-profile"));
-    let danger = gio::Menu::new();
-    danger.append_item(&item("btn_uninstall_ellipsis", "win.app-uninstall"));
     let menu = gio::Menu::new();
     menu.append_section(None, &main);
-    menu.append_section(None, &danger);
-    let button = gtk4::MenuButton::builder()
-        .icon_name("view-more-symbolic")
-        .tooltip_text(t("menu_more"))
-        .menu_model(&menu)
-        .build();
-    crate::widgets::set_accessible_label(&button, &t("menu_more"));
-    button
+    if !busy {
+        let danger = gio::Menu::new();
+        danger.append_item(&item("btn_uninstall_ellipsis", "win.app-uninstall"));
+        menu.append_section(None, &danger);
+    }
+    menu
 }
 
 fn hero_summary(record: &AppRecord) -> String {
@@ -478,6 +503,9 @@ struct UpdateSection {
     headline: gtk4::Label,
     offer_buttons: gtk4::Box,
     release_page: gtk4::Button,
+    cancel: gtk4::Button,
+    /// The job that `cancel` takes back.
+    cancel_job: Rc<Cell<Option<JobId>>>,
     notes: gtk4::Expander,
     notes_text: gtk4::Label,
     progress: gtk4::ProgressBar,
@@ -509,6 +537,18 @@ impl UpdateSection {
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         top.append(&headline);
         top.append(&offer_buttons);
+        let cancel = gtk4::Button::builder()
+            .label(t("btn_cancel_update"))
+            .valign(gtk4::Align::Center)
+            .build();
+        let cancel_job: Rc<Cell<Option<JobId>>> = Rc::default();
+        let (sender, job) = (tx.clone(), cancel_job.clone());
+        cancel.connect_clicked(move |_| {
+            if let Some(id) = job.get() {
+                sender.send(Msg::CancelJob(id));
+            }
+        });
+        top.append(&cancel);
 
         // Release notes come from the network: plain text only, never markup.
         let notes_text = wrapped_label("", &[]);
@@ -567,6 +607,7 @@ impl UpdateSection {
         let repo_error = note_row("dialog-warning-symbolic", &t("update_repo_invalid"));
         repo_error.add_css_class("error");
         group.add(&repo_error);
+        link_error(&repo, &repo_error);
 
         Self {
             id,
@@ -574,6 +615,8 @@ impl UpdateSection {
             headline,
             offer_buttons,
             release_page,
+            cancel,
+            cancel_job,
             notes,
             notes_text,
             progress,
@@ -587,38 +630,28 @@ impl UpdateSection {
     }
 
     fn sync_repo(&self, invalid: bool) {
-        set_error(&self.repo, invalid);
+        set_field_error(&self.repo, invalid);
         self.repo_error.set_visible(invalid);
     }
 
-    fn sync(&self, app: &AppEntry, busy: Option<Busy>) {
+    fn sync(&self, app: &AppEntry, busy: Option<Busy>, cancellable: Option<JobId>) {
         debug_assert_eq!(app.record.id, self.id);
         let checking = app.update == UpdateState::Checking;
         self.spinner.set_spinning(checking);
         self.spinner.set_visible(checking);
         self.check.set_sensitive(!checking && busy.is_none());
-        self.status.set_subtitle(&match &app.update {
-            UpdateState::Unknown => t("update_not_checked"),
-            UpdateState::Checking => t("update_checking"),
-            UpdateState::NoSource => t("update_no_source"),
-            UpdateState::UpToDate => t("update_up_to_date"),
-            UpdateState::Available(candidate) => {
-                tf("update_ready", &[("version", &candidate.latest_version)])
-            }
-            UpdateState::Failed(e) => e.message.clone(),
-        });
-        self.status.set_tooltip_text(
-            match &app.update {
-                UpdateState::Failed(e) => Some(e.to_string()),
-                _ => None,
-            }
-            .as_deref(),
-        );
+        self.status.set_subtitle(&update_status(app));
+        let details = app.check_error.as_ref().map(ToString::to_string);
+        self.status.set_tooltip_text(details.as_deref());
 
         let candidate = app.candidate();
         self.offer
             .set_visible(candidate.is_some() || busy.is_some());
         self.offer_buttons.set_visible(busy.is_none());
+        // Once files are being replaced, the button stays but does nothing.
+        self.cancel.set_visible(busy.is_some());
+        self.cancel.set_sensitive(cancellable.is_some());
+        self.cancel_job.set(cancellable);
         self.progress.set_visible(busy.is_some());
         self.notes.set_visible(false);
         if let Some(busy) = busy {

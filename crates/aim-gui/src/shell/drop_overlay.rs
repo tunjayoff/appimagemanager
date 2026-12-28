@@ -8,7 +8,7 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio};
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Covers the window while files are dragged over it.
 #[derive(Debug)]
@@ -152,10 +152,35 @@ fn allowed_action(target: &gtk4::DropTarget) -> gdk::DragAction {
     }
 }
 
+/// Files without an extension may be AppImages too, and `App-1.2` only looks like it had one. What
+/// they really are turns out when they are inspected.
+fn may_be_appimage(path: &Path) -> bool {
+    is_appimage_filename(path)
+        || path.extension().is_none_or(|extension| {
+            let first = extension.as_encoded_bytes().first();
+            first.is_none_or(u8::is_ascii_digit)
+        })
+}
+
 fn appimages(list: &gdk::FileList) -> Vec<PathBuf> {
     list.files()
         .iter()
         .filter_map(gio::File::path)
-        .filter(|path| is_appimage_filename(path))
+        .filter(|path| may_be_appimage(path))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_without_an_extension_can_be_dropped() {
+        for name in ["a.AppImage", "a.appimage", "krita", "Krita-5.2.1", "a."] {
+            assert!(may_be_appimage(Path::new(name)), "{name}");
+        }
+        for name in ["notes.txt", "a.AppImage.part", "photo.jpg"] {
+            assert!(!may_be_appimage(Path::new(name)), "{name}");
+        }
+    }
 }

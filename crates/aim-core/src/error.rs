@@ -48,6 +48,21 @@ pub enum AimError {
     #[error("network or update error: {0}")]
     Network(String),
 
+    #[error(
+        "GitHub API rate limit reached for {repo}{}",
+        format_retry_after(*retry_after_secs)
+    )]
+    RateLimited {
+        repo: String,
+        retry_after_secs: Option<u64>,
+    },
+
+    #[error("no release found for {repo}{}", format_release_tag(tag.as_deref()))]
+    ReleaseNotFound { repo: String, tag: Option<String> },
+
+    #[error("cannot compare installed version '{current}' with release '{release}'")]
+    VersionComparisonFailed { current: String, release: String },
+
     #[error("integrity verification failed: expected {expected}, got {actual}")]
     IntegrityMismatch { expected: String, actual: String },
 
@@ -57,8 +72,32 @@ pub enum AimError {
     #[error("runtime tool unavailable: {0}")]
     ToolUnavailable(String),
 
+    #[error("'{app_name}' exited immediately ({status}): {detail}")]
+    ExitedImmediately {
+        app_name: String,
+        status: String,
+        detail: String,
+    },
+
+    #[error(
+        "'{app_name}' requires FUSE to run: {detail}\n\
+         Hint: Turn on 'Run Without FUSE' in the app's launch settings, or install fuse2."
+    )]
+    FuseUnavailable { app_name: String, detail: String },
+
+    #[error("custom installation directory '{path}' is unavailable: {reason}")]
+    CustomDirUnavailable { path: PathBuf, reason: String },
+
     #[error("operation failed: {0}")]
     Operation(String),
+}
+
+fn format_retry_after(retry_after_secs: Option<u64>) -> String {
+    retry_after_secs.map_or_else(String::new, |secs| format!(" (retry after {secs}s)"))
+}
+
+fn format_release_tag(tag: Option<&str>) -> String {
+    tag.map_or_else(String::new, |t| format!(" (tag '{t}')"))
 }
 
 pub type Result<T> = std::result::Result<T, AimError>;

@@ -3,7 +3,8 @@
 use super::draft::{EnvIssue, ProfileDraft};
 use super::error_text::ErrorText;
 use super::install::{
-    InstallView, ItemId, ItemStatus, ModeBlock, ModeChoice, Original, UpgradeKind, stages_for,
+    InstallBlock, InstallView, ItemId, ItemStatus, ModeBlock, ModeChoice, Original, UpgradeKind,
+    stages_for,
 };
 use super::model::{
     AppEntry, Busy, Filter, Layout, Model, RecentFile, RootPage, ScanState, SidebarSection,
@@ -11,19 +12,20 @@ use super::model::{
 };
 use super::msg::{
     Change, Effect, JobId, JobKind, JobOutcome, Msg, PickFiles, ProfileEdit, RemovalReport,
-    SandboxSwitch, ToastAction, UndoEdit, UpdateStamp,
+    RenamedUpdate, SandboxSwitch, ToastAction, UndoEdit, UnsavedEdits, UpdateStamp,
 };
 use super::view_model::{
-    AppVm, Badge, FolderIssue, StorageUsage, app_vms, display_path, filter_counts, fold_for_search,
-    folder_issue, format_age, maintenance_count,
+    AppVm, Badge, FolderIssue, StorageUsage, app_vms, close_text, command_preview, display_path,
+    filter_counts, fold_for_search, folder_issue, format_age, install_block_text,
+    maintenance_count, tn, update_status,
 };
-use aim_core::AppPaths;
 use aim_core::model::{
     AppHealth, AppImageFormat, AppImageMetadata, AppRecord, DefaultInstallMode, InstallMode,
     LaunchProfile, LeftoverItem, LeftoverKind, LibrarySortOrder, LibraryViewMode, ProgressEvent,
     ProgressStage, Settings, SystemDiagnostics, UpdateCandidate, UpdateStatus,
 };
 use aim_core::ops::InstallResult;
+use aim_core::{AimError, AppPaths};
 use chrono::{DateTime, Duration, Local, Utc};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,6 +69,7 @@ fn record(name: &str, version: &str, mode: InstallMode) -> AppRecord {
         custom_update_repo: None,
         exec_args: Vec::new(),
         exec_env: std::collections::BTreeMap::new(),
+        recommended_qt_xcb: false,
         launch_profile: LaunchProfile::default(),
         installed_at: DateTime::UNIX_EPOCH,
         updated_at: DateTime::UNIX_EPOCH,
@@ -1091,7 +1094,13 @@ fn closing_asks_only_while_jobs_are_running() {
     offer_update(&mut model, &app);
     model.update(Msg::ApplyUpdate(app.id));
     let (changes, _) = model.update(Msg::CloseRequested);
-    assert_eq!(changes, [Change::ConfirmClose(1)]);
+    assert_eq!(
+        changes,
+        [Change::ConfirmClose {
+            jobs: 1,
+            edits: UnsavedEdits::None,
+        }]
+    );
     let (changes, _) = model.update(Msg::CloseConfirmed);
     assert_eq!(changes, [Change::CloseWindow]);
 }
@@ -1128,11 +1137,17 @@ fn quoted_arguments_survive_a_round_trip() {
     app.launch_profile.extra_args = vec!["--title=a b".to_owned(), "-x".to_owned()];
     let mut draft = ProfileDraft::new(&app);
     assert_eq!(draft.build_profile(&app.launch_profile), app.launch_profile);
-    draft.apply(ProfileEdit::Args(r#"--title="a b" -y"#.to_owned()), false);
+    draft.apply(
+        ProfileEdit::Args(r#"--title="a b" -y"#.to_owned()),
+        &LaunchProfile::default(),
+    );
     let args = draft.build_profile(&app.launch_profile).extra_args;
     assert_eq!(args, ["--title=a b", "-y"]);
     // While a quote is open, the last valid arguments stay in effect.
-    draft.apply(ProfileEdit::Args(r#"--title="a"#.to_owned()), false);
+    draft.apply(
+        ProfileEdit::Args(r#"--title="a"#.to_owned()),
+        &LaunchProfile::default(),
+    );
     assert!(draft.args_error());
     let args = draft.build_profile(&app.launch_profile).extra_args;
     assert_eq!(args, app.launch_profile.extra_args);
@@ -1149,10 +1164,19 @@ fn invalid_environment_rows_are_reported_and_not_saved() {
         ("GOOD", "2"),
         ("", ""),
     ] {
-        draft.apply(ProfileEdit::EnvAdd { after: None }, false);
+        draft.apply(
+            ProfileEdit::EnvAdd { after: None },
+            &LaunchProfile::default(),
+        );
         let id = draft.values.env.last().map_or(0, |row| row.id);
-        draft.apply(ProfileEdit::EnvKey(id, key.to_owned()), false);
-        draft.apply(ProfileEdit::EnvValue(id, value.to_owned()), false);
+        draft.apply(
+            ProfileEdit::EnvKey(id, key.to_owned()),
+            &LaunchProfile::default(),
+        );
+        draft.apply(
+            ProfileEdit::EnvValue(id, value.to_owned()),
+            &LaunchProfile::default(),
+        );
     }
     assert_eq!(
         draft.env_issues(),
@@ -1180,10 +1204,16 @@ fn invalid_environment_rows_are_reported_and_not_saved() {
 fn pasted_assignments_are_split_into_rows() {
     let app = record("A", "1", InstallMode::Library);
     let mut draft = ProfileDraft::new(&app);
-    draft.apply(ProfileEdit::EnvAdd { after: None }, false);
+    draft.apply(
+        ProfileEdit::EnvAdd { after: None },
+        &LaunchProfile::default(),
+    );
     let id = draft.values.env[0].id;
     let pasted = "export A=1\n# note\n\nB=\"x y\"\nC=a=b\n";
-    draft.apply(ProfileEdit::EnvKey(id, pasted.to_owned()), false);
+    draft.apply(
+        ProfileEdit::EnvKey(id, pasted.to_owned()),
+        &LaunchProfile::default(),
+    );
     let rows: Vec<_> = draft
         .values
         .env
@@ -1193,7 +1223,10 @@ fn pasted_assignments_are_split_into_rows() {
     assert_eq!(rows, [("A", "1"), ("B", "x y"), ("C", "a=b")]);
 
     // Typing `=` after a name jumps to the value and keeps what is already there.
-    draft.apply(ProfileEdit::EnvKey(id, "A2=".to_owned()), false);
+    draft.apply(
+        ProfileEdit::EnvKey(id, "A2=".to_owned()),
+        &LaunchProfile::default(),
+    );
     assert_eq!(draft.values.env[0].key, "A2");
     assert_eq!(draft.values.env[0].value, "1");
 }
@@ -1345,13 +1378,19 @@ fn an_invalid_repository_keeps_the_saved_one() {
     let mut app = record("A", "1", InstallMode::Library);
     app.custom_update_repo = Some("owner/repo".to_owned());
     let mut draft = ProfileDraft::new(&app);
-    draft.apply(ProfileEdit::Repo("not a repo".to_owned()), false);
+    draft.apply(
+        ProfileEdit::Repo("not a repo".to_owned()),
+        &LaunchProfile::default(),
+    );
     assert!(draft.repo_error());
     assert_eq!(
         draft.build_repo(Some("owner/repo")).as_deref(),
         Some("owner/repo")
     );
-    draft.apply(ProfileEdit::Repo("  ".to_owned()), false);
+    draft.apply(
+        ProfileEdit::Repo("  ".to_owned()),
+        &LaunchProfile::default(),
+    );
     assert!(!draft.repo_error());
     assert_eq!(draft.build_repo(Some("owner/repo")), None);
 }
@@ -1675,10 +1714,581 @@ fn command_preview_shows_the_flags_of_the_app_itself() {
     app.exec_env.insert("FOO".into(), "bar".into());
     app.launch_profile.extra_args = vec!["--mine".into()];
     let model = model_with(vec![app.clone()]);
-    let preview = super::view_model::command_preview(&model, app.id).unwrap_or_default();
+    let preview = command_preview(&model, app.id).unwrap_or_default();
     assert!(preview.contains("FOO=bar "), "{preview}");
     assert!(
         preview.ends_with("a.AppImage --no-sandbox --mine"),
         "{preview}"
     );
+}
+
+// --- Failures and cancelled work -----------------------------------------------------------------
+
+fn edit_args(model: &mut Model, app: Uuid, args: &str) -> u64 {
+    model.update(Msg::EditProfile(app, ProfileEdit::Args(args.to_owned())));
+    model.drafts[&app].rev
+}
+
+/// Types `args` on the detail page of `app` and lets writing them fail.
+fn fail_to_save(model: &mut Model, app: &AppRecord, args: &str) {
+    model.update(Msg::OpenApp(app.id));
+    let rev = edit_args(model, app.id, args);
+    let (_, effects) = model.update(Msg::FlushProfile(app.id, rev));
+    assert!(saved_profile(&effects).is_some());
+    let result = Err(reason("disk full"));
+    let (changes, _) = model.update(Msg::ProfileSaved {
+        app: app.id,
+        rev,
+        result,
+    });
+    assert_eq!(toasts(&changes).len(), 1);
+}
+
+#[test]
+fn edits_that_could_not_be_saved_are_kept() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    fail_to_save(&mut model, &app, "--mine");
+
+    let (changes, _) = load(&mut model, vec![healthy(app.clone())]);
+    assert!(!changes.contains(&Change::DetailRebuild));
+    assert_eq!(model.drafts[&app.id].values.args, "--mine");
+
+    // Leaving the page tries again, and success makes it an ordinary draft.
+    let (_, effects) = model.update(Msg::Back);
+    let Some((rev, launch_profile, _)) = saved_profile(&effects) else {
+        panic!("not tried again");
+    };
+    assert!(model.drafts.contains_key(&app.id));
+    let saved = AppRecord {
+        launch_profile,
+        ..app.clone()
+    };
+    model.update(Msg::ProfileSaved {
+        app: app.id,
+        rev,
+        result: Ok(Box::new(saved)),
+    });
+    assert!(model.drafts.is_empty());
+}
+
+#[test]
+fn a_failed_save_does_not_block_closing() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    fail_to_save(&mut model, &app, "--mine");
+    let (changes, effects) = model.update(Msg::CloseRequested);
+    assert_eq!(changes, [Change::CloseWindow]);
+    assert!(effects.is_empty());
+}
+
+#[test]
+fn a_failed_check_keeps_the_known_update() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    offer_update(&mut model, &app);
+    model.update(Msg::CheckUpdate(app.id));
+    model.update(Msg::UpdateChecked(
+        UpdateStamp::of(&app),
+        Err(reason("offline")),
+    ));
+    let entry = &model.apps[0];
+    assert!(entry.candidate().is_some());
+    assert_eq!(entry.check_error, Some(reason("offline")));
+    let status = update_status(entry);
+    assert!(status.contains("9.0") && status.contains("offline"));
+
+    // The error survives a reload and goes away with the next check.
+    load(&mut model, vec![healthy(app.clone())]);
+    assert!(model.apps[0].check_error.is_some());
+    model.update(Msg::CheckUpdate(app.id));
+    assert_eq!(model.apps[0].check_error, None);
+}
+
+#[test]
+fn a_failed_first_check_can_be_repeated() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    model.update(Msg::CheckUpdate(app.id));
+    assert_eq!(model.apps[0].update, UpdateState::Checking);
+    let failed = Err(reason("offline"));
+    model.update(Msg::UpdateChecked(UpdateStamp::of(&app), failed));
+    assert_eq!(model.apps[0].update, UpdateState::Unknown);
+    assert_eq!(update_status(&model.apps[0]), "offline");
+    let (_, effects) = model.update(Msg::CheckUpdate(app.id));
+    assert!(matches!(effects.as_slice(), [Effect::CheckUpdates(_)]));
+}
+
+#[test]
+fn a_waiting_update_can_be_taken_back() {
+    let apps = ["A", "B"].map(|name| record(name, "1", InstallMode::Library));
+    let mut model = model_with(apps.to_vec());
+    for app in &apps {
+        offer_update(&mut model, app);
+        model.update(Msg::ApplyUpdate(app.id));
+    }
+    let Some(waiting) = model.jobs.cancellable(apps[1].id) else {
+        panic!("a waiting job can always be cancelled");
+    };
+    let (changes, effects) = model.update(Msg::CancelJob(waiting));
+    assert!(effects.is_empty());
+    assert!(changes.contains(&Change::DetailStatus));
+    assert_eq!(toasts(&changes).len(), 1);
+    assert_eq!(model.jobs.busy(apps[1].id), None);
+    assert!(model.jobs.busy(apps[0].id).is_some());
+    assert!(model.apps[1].candidate().is_some());
+}
+
+#[test]
+fn only_the_download_of_a_running_update_can_be_stopped() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    offer_update(&mut model, &app);
+    let (id, _) = only_job(&model.update(Msg::ApplyUpdate(app.id)).1);
+    let progress = |model: &mut Model, stage| {
+        let event = ProgressEvent {
+            stage,
+            fraction: 0.5,
+            message: String::new(),
+        };
+        model.update(Msg::JobProgress(id, event));
+    };
+    assert_eq!(model.jobs.cancellable(app.id), Some(id));
+    progress(&mut model, ProgressStage::Copy);
+    assert_eq!(model.jobs.cancellable(app.id), None);
+    assert!(model.update(Msg::CancelJob(id)).1.is_empty());
+
+    progress(&mut model, ProgressStage::Download);
+    let (_, effects) = model.update(Msg::CancelJob(id));
+    assert!(matches!(effects.as_slice(), [Effect::AbortDownload(job)] if *job == id));
+    // It stays busy until the download has really ended, and cannot be stopped twice.
+    assert!(model.jobs.busy(app.id).is_some());
+    assert!(model.update(Msg::CancelJob(id)).1.is_empty());
+    let (changes, _) = model.update(Msg::JobDone(id, JobOutcome::Cancelled));
+    assert_eq!(toasts(&changes).len(), 1);
+    assert!(model.jobs.is_idle());
+    assert!(model.apps[0].candidate().is_some());
+}
+
+#[test]
+fn update_all_counts_cancelled_updates() {
+    let apps = ["A", "B"].map(|name| record(name, "1", InstallMode::Library));
+    let mut model = model_with(apps.to_vec());
+    for app in &apps {
+        offer_update(&mut model, app);
+    }
+    let (first, _) = only_job(&model.update(Msg::UpdateAll).1);
+    let waiting = model.jobs.cancellable(apps[1].id);
+    let (changes, _) = model.update(Msg::CancelJob(waiting.unwrap_or(first)));
+    assert_eq!(toasts(&changes), []);
+    let done = JobOutcome::Installed(Ok(install_result(&apps[0], "9.0")));
+    let (changes, _) = model.update(Msg::JobDone(first, done));
+    let expected = [tn("summary_updated", 1), tn("summary_cancelled", 1)].join(", ");
+    assert_eq!(toasts(&changes), [(expected, None)]);
+    assert!(model.batch.is_none());
+}
+
+/// Lets the running update of the only app turn out to be called "New".
+fn rename_during_update(model: &mut Model, app: &AppRecord) -> Vec<Change> {
+    offer_update(model, app);
+    let (id, _) = only_job(&model.update(Msg::ApplyUpdate(app.id)).1);
+    let update = RenamedUpdate {
+        file: "/cache/renamed-1/new.AppImage".into(),
+        found: "New".to_owned(),
+        reason: reason("mismatch"),
+    };
+    model
+        .update(Msg::JobDone(id, JobOutcome::Renamed(update)))
+        .0
+}
+
+#[test]
+fn a_renamed_update_is_installed_only_after_asking() {
+    let app = record("Old", "1", InstallMode::Library);
+    let answer = |same_app| Msg::RenameAnswered {
+        app: app.id,
+        same_app,
+    };
+    let mut model = model_with(vec![app.clone()]);
+    let changes = rename_during_update(&mut model, &app);
+    assert_eq!(toasts(&changes), []);
+    assert!(changes.contains(&Change::ConfirmRename {
+        app: app.id,
+        name: "Old".to_owned(),
+        found: "New".to_owned(),
+    }));
+    let (_, effects) = model.update(answer(true));
+    let (id, kind) = only_job(&effects);
+    assert!(matches!(kind, JobKind::Renamed { file, .. } if file.ends_with("new.AppImage")));
+    // An answer counts only once.
+    assert!(model.update(answer(true)).1.is_empty());
+    let done = JobOutcome::Installed(Ok(install_result(&app, "9.0")));
+    assert_eq!(toasts(&model.update(Msg::JobDone(id, done)).0).len(), 1);
+
+    let mut model = model_with(vec![app.clone()]);
+    rename_during_update(&mut model, &app);
+    let (_, effects) = model.update(answer(false));
+    assert!(matches!(effects.as_slice(), [Effect::DiscardDownload(_)]));
+    assert!(model.jobs.is_idle() && model.renamed.is_empty());
+}
+
+#[test]
+fn a_renamed_update_of_a_removed_app_is_discarded() {
+    let app = record("Old", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    rename_during_update(&mut model, &app);
+    load(&mut model, Vec::new());
+    let (_, effects) = model.update(Msg::RenameAnswered {
+        app: app.id,
+        same_app: true,
+    });
+    assert!(matches!(effects.as_slice(), [Effect::DiscardDownload(_)]));
+}
+
+// --- Several files of one app --------------------------------------------------------------------
+
+#[test]
+fn only_the_newest_of_several_versions_is_installed() {
+    let mut model = model_with(Vec::new());
+    let ids = offer(&mut model, &["/d/a1", "/d/a3", "/d/a2", "/d/b"]);
+    for (id, name, version) in [
+        (ids[0], "A", "1"),
+        (ids[1], "A", "3"),
+        (ids[2], "A", "2"),
+        (ids[3], "B", "1"),
+    ] {
+        inspected(&mut model, id, metadata(name, Some(version)));
+    }
+    let newer = |model: &Model, id| {
+        item_view(model, id, |model, item| {
+            model.superseded_by(item).map(|item| item.id)
+        })
+    };
+    assert_eq!(newer(&model, ids[0]), Some(ids[1]));
+    assert_eq!(newer(&model, ids[1]), None);
+    assert_eq!(newer(&model, ids[3]), None);
+
+    let (_, effects) = model.update(Msg::InstallAll);
+    assert!(matches!(
+        only_job(&effects).1,
+        JobKind::Install { source, .. } if source.ends_with("a3")
+    ));
+    assert_eq!(model.jobs.count(), 2);
+    assert_eq!(status(&model, ids[0]), ItemStatus::Skipped);
+    assert_eq!(status(&model, ids[2]), ItemStatus::Skipped);
+}
+
+#[test]
+fn removing_the_newer_file_brings_the_older_one_back() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app]);
+    let ids = offer(&mut model, &["/d/a2", "/d/same", "/d/a3"]);
+    inspected(&mut model, ids[0], metadata("A", Some("2")));
+    // Without comparable versions the first file wins, so exactly one is installed.
+    inspected(&mut model, ids[1], metadata("A", None));
+    inspected(&mut model, ids[2], metadata("A", Some("3")));
+    model.update(Msg::RemoveItem(ids[2]));
+    let (_, effects) = model.update(Msg::InstallAll);
+    assert!(matches!(
+        only_job(&effects).1,
+        JobKind::Install { source, .. } if source.ends_with("a2")
+    ));
+    assert_eq!(model.jobs.count(), 1);
+}
+
+#[test]
+fn a_busy_app_explains_why_its_file_cannot_be_installed() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    offer_update(&mut model, &app);
+    let ids = offer(&mut model, &["/d/a2"]);
+    inspected(&mut model, ids[0], metadata("A", Some("2")));
+    let block = |model: &Model| item_view(model, ids[0], Model::install_block);
+    assert_eq!(block(&model), None);
+    let (id, _) = only_job(&model.update(Msg::ApplyUpdate(app.id)).1);
+    assert_eq!(block(&model), Some(InstallBlock::Busy("A".to_owned())));
+    let text = install_block_text(
+        &InstallBlock::Busy("A".to_owned()),
+        &metadata("A", Some("2")),
+    );
+    assert!(text.contains('A') && !text.contains('_'));
+    // The open dialog is redrawn when the reason is gone.
+    let (changes, _) = model.update(Msg::JobDone(id, JobOutcome::Cancelled));
+    assert!(changes.contains(&Change::Install));
+    assert_eq!(block(&model), None);
+}
+
+#[test]
+fn an_app_without_its_program_is_not_launchable() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = empty_model();
+    for (path, launchable) in [
+        (app.executable_path.clone(), false),
+        (app.desktop_file.clone().unwrap_or_default(), true),
+    ] {
+        let missing = vec![path];
+        let health = AppHealth::MissingFiles { missing };
+        load(&mut model, vec![(app.clone(), health)]);
+        assert_eq!(model.apps[0].is_launchable(), launchable);
+        assert_eq!(app_vms(&model)[0].launchable, launchable);
+        let (_, effects) = model.update(Msg::Launch(app.id));
+        assert_eq!(!effects.is_empty(), launchable);
+    }
+}
+
+// --- System tools, the watched folder and the import ----------------------------------------------
+
+#[test]
+fn system_tools_are_checked_again_and_redrawn_only_when_they_change() {
+    let mut model = model_with(Vec::new());
+    for msg in [Msg::WindowFocused, Msg::Refresh] {
+        let (_, effects) = model.update(msg);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Diagnose)));
+    }
+    let (changes, _) = model.update(Msg::Diagnosed(Box::new(system())));
+    assert_eq!(changes, []);
+    let mut without = system();
+    without.has_bwrap = false;
+    let (changes, _) = model.update(Msg::Diagnosed(Box::new(without)));
+    assert_eq!(changes, [Change::System]);
+    assert!(!model.system.has_bwrap);
+}
+
+#[test]
+fn new_files_are_announced_unless_they_are_ours() {
+    let app = record("A", "1", InstallMode::RegisterInPlace);
+    let mut model = model_with(vec![app.clone()]);
+    let in_library = model.paths.library_dir.join("b.AppImage");
+    for ours in [app.install_path, in_library] {
+        let (changes, _) = model.update(Msg::WatchDetected(ours));
+        assert_eq!(changes, []);
+    }
+    let new = PathBuf::from("/watched/new.AppImage");
+    let (changes, _) = model.update(Msg::WatchDetected(new.clone()));
+    assert!(changes.contains(&Change::NotifyNewFile(new.clone())));
+    assert!(matches!(
+        toasts(&changes).as_slice(),
+        [(_, Some(ToastAction::Install(path)))] if *path == new
+    ));
+}
+
+#[test]
+fn recent_files_include_the_watched_folder_only_while_it_is_watched() {
+    let searched = |effects: &[Effect]| {
+        effects.iter().find_map(|effect| match effect {
+            Effect::DiscoverRecent(dir) => Some(dir.clone()),
+            _ => None,
+        })
+    };
+    let mut model = model_with(Vec::new());
+    assert_eq!(searched(&model.update(Msg::Refresh).1), Some(None));
+    let default = model.paths.default_watch_dir.clone();
+    let (_, effects) = model.update(Msg::SetWatchEnabled(true));
+    assert_eq!(searched(&effects), Some(Some(default)));
+    let other = PathBuf::from("/other");
+    let (_, effects) = model.update(Msg::SetWatchFolder(Some(other.clone())));
+    assert_eq!(searched(&effects), Some(Some(other)));
+    let (_, effects) = model.update(Msg::SetWatchEnabled(false));
+    assert_eq!(searched(&effects), Some(None));
+}
+
+#[test]
+fn the_import_from_v1_is_reported_once() {
+    let started = |migration| {
+        let mut model = empty_model();
+        model.migration = migration;
+        let first = toasts(&model.update(Msg::Started).0);
+        assert_eq!(toasts(&model.update(Msg::Started).0), []);
+        first
+    };
+    assert_eq!(started(None), []);
+    assert_eq!(started(Some(Ok(0))), []);
+    assert_eq!(started(Some(Ok(2))), [(tn("toast_migrated", 2), None)]);
+    assert!(matches!(
+        started(Some(Err(reason("unreadable")))).as_slice(),
+        [(_, Some(ToastAction::Details { body, .. }))] if body == "unreadable"
+    ));
+}
+
+#[test]
+fn turkish_texts_call_leftovers_by_one_name() {
+    let tr = catalog("tr");
+    for key in ["maint_cleanable", "maint_empty", "maint_kind_marked"] {
+        let text = tr[key].to_lowercase();
+        assert!(text.contains("kalıntı") && !text.contains("artık"), "{key}");
+    }
+    assert_eq!(tr["detail_sandbox"], "Sandbox");
+}
+
+// --- Closing during an operation, and resetting ---------------------------------------------------
+
+/// An app that is being updated while its arguments have been edited.
+fn edited_during_update(app: &AppRecord) -> (Model, JobId) {
+    let mut model = model_with(vec![app.clone()]);
+    offer_update(&mut model, app);
+    let (id, _) = only_job(&model.update(Msg::ApplyUpdate(app.id)).1);
+    model.update(Msg::OpenApp(app.id));
+    let rev = edit_args(&mut model, app.id, "--mine");
+    let (_, effects) = model.update(Msg::FlushProfile(app.id, rev));
+    assert!(saved_profile(&effects).is_none(), "waits for the update");
+    (model, id)
+}
+
+fn close_question(model: &mut Model) -> Option<(usize, UnsavedEdits)> {
+    let (changes, _) = model.update(Msg::CloseRequested);
+    changes.into_iter().find_map(|change| match change {
+        Change::ConfirmClose { jobs, edits } => Some((jobs, edits)),
+        _ => None,
+    })
+}
+
+#[test]
+fn closing_during_an_update_saves_the_edits_first() {
+    let app = record("A", "1", InstallMode::Library);
+    let (mut model, _) = edited_during_update(&app);
+    assert_eq!(
+        close_question(&mut model),
+        Some((1, UnsavedEdits::SavedFirst))
+    );
+    let (changes, effects) = model.update(Msg::CloseConfirmed);
+    assert!(!changes.contains(&Change::CloseWindow));
+    assert_eq!(toasts(&changes).len(), 1);
+    let Some((rev, launch_profile, _)) = saved_profile(&effects) else {
+        panic!("the edit is lost");
+    };
+    assert_eq!(launch_profile.extra_args, ["--mine"]);
+    let saved = AppRecord {
+        launch_profile,
+        ..app.clone()
+    };
+    let (changes, _) = model.update(Msg::ProfileSaved {
+        app: app.id,
+        rev,
+        result: Ok(Box::new(saved)),
+    });
+    assert!(changes.contains(&Change::CloseWindow));
+}
+
+#[test]
+fn nobody_has_to_wait_forever_to_close() {
+    let app = record("A", "1", InstallMode::Library);
+    let (mut model, _) = edited_during_update(&app);
+    model.update(Msg::CloseConfirmed);
+    assert_eq!(close_question(&mut model), Some((1, UnsavedEdits::Lost)));
+    let (changes, _) = model.update(Msg::CloseConfirmed);
+    assert_eq!(changes, [Change::CloseWindow]);
+
+    // Another process can hold up the edits although nothing is running here.
+    let mut model = model_with(vec![app.clone()]);
+    model.update(Msg::OpenApp(app.id));
+    edit_args(&mut model, app.id, "--mine");
+    assert_eq!(close_question(&mut model), None);
+    assert_eq!(close_question(&mut model), Some((0, UnsavedEdits::Lost)));
+}
+
+#[test]
+fn a_failed_save_keeps_the_window_open_and_the_queue_going() {
+    let app = record("A", "1", InstallMode::Library);
+    let other = record("B", "1", InstallMode::Library);
+    let (mut model, id) = edited_during_update(&app);
+    load(
+        &mut model,
+        vec![healthy(app.clone()), healthy(other.clone())],
+    );
+    offer_update(&mut model, &other);
+    model.update(Msg::ApplyUpdate(other.id));
+    let (_, effects) = model.update(Msg::CloseConfirmed);
+    let Some((rev, ..)) = saved_profile(&effects) else {
+        panic!("the edit is lost");
+    };
+    // The next update would only be interrupted.
+    let (_, effects) = model.update(Msg::JobDone(id, JobOutcome::Cancelled));
+    assert!(started_jobs(&effects).is_empty());
+
+    let (changes, effects) = model.update(Msg::ProfileSaved {
+        app: app.id,
+        rev,
+        result: Err(reason("disk full")),
+    });
+    assert!(!changes.contains(&Change::CloseWindow));
+    assert_eq!(
+        only_job(&effects).0,
+        model.jobs.running.keys().copied().next().unwrap_or(id)
+    );
+    assert!(model.jobs.busy(other.id).is_some());
+}
+
+#[test]
+fn settings_of_an_app_that_is_being_removed_do_not_hold_up_closing() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    model.update(Msg::OpenApp(app.id));
+    edit_args(&mut model, app.id, "--mine");
+    model.update(Msg::RequestUninstall(app.id));
+    model.update(Msg::UninstallConfirmed);
+    assert_eq!(close_question(&mut model), Some((1, UnsavedEdits::None)));
+    let (changes, effects) = model.update(Msg::CloseConfirmed);
+    assert_eq!(changes, [Change::CloseWindow]);
+    assert!(effects.is_empty());
+}
+
+#[test]
+fn edits_that_cannot_be_saved_are_not_announced_when_closing() {
+    let app = record("A", "1", InstallMode::Library);
+    let mut model = model_with(vec![app.clone()]);
+    offer_update(&mut model, &app);
+    model.update(Msg::ApplyUpdate(app.id));
+    model.update(Msg::OpenApp(app.id));
+    edit_args(&mut model, app.id, "'open");
+    assert_eq!(close_question(&mut model), Some((1, UnsavedEdits::None)));
+}
+
+#[test]
+fn the_close_question_says_what_happens_to_the_edits() {
+    let texts = [
+        close_text(1, UnsavedEdits::None),
+        close_text(1, UnsavedEdits::SavedFirst),
+        close_text(1, UnsavedEdits::Lost),
+    ];
+    assert!(texts[1].starts_with(&texts[0]) && texts[2].starts_with(&texts[0]));
+    assert!(texts[1] != texts[0] && texts[2] != texts[0] && texts[1] != texts[2]);
+    assert!(texts[2].ends_with(&close_text(0, UnsavedEdits::Lost)));
+}
+
+#[test]
+fn a_reset_keeps_what_the_app_needs_to_start() {
+    for recommended in [true, false] {
+        let mut app = record("Old Qt", "1", InstallMode::Library);
+        app.recommended_qt_xcb = recommended;
+        app.launch_profile.force_qt_xcb = !recommended;
+        app.launch_profile.extra_args = vec!["--mine".to_owned()];
+        let mut model = model_with(vec![app.clone()]);
+        model.update(Msg::OpenApp(app.id));
+        let (changes, _) = model.update(Msg::EditProfile(app.id, ProfileEdit::Reset));
+        let values = model.drafts[&app.id].values.clone();
+        assert_eq!(values.force_qt_xcb, recommended);
+        assert!(values.args.is_empty());
+
+        let undo = toasts(&changes).into_iter().find_map(|(_, action)| action);
+        let Some(ToastAction::Undo(id, undo)) = undo else {
+            panic!("a reset can be undone");
+        };
+        model.update(Msg::UndoEdit(id, undo));
+        assert_eq!(model.drafts[&app.id].values.force_qt_xcb, !recommended);
+    }
+}
+
+#[test]
+fn the_preview_explains_errors_like_every_other_place() {
+    let mut model = model_with(Vec::new());
+    let missing = Uuid::new_v4();
+    let expected = ErrorText::from(AimError::NotFound(missing.to_string()));
+    assert_eq!(command_preview(&model, missing), Err(expected));
+
+    let mut app = record("A", "1", InstallMode::Library);
+    app.launch_profile.sandbox.enabled = true;
+    load(&mut model, vec![healthy(app.clone())]);
+    model.system.has_bwrap = false;
+    let error = command_preview(&model, app.id).err();
+    assert!(error.is_some_and(|e| e.message.contains("bubblewrap") && e.detail.is_none()));
 }

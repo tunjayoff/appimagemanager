@@ -257,6 +257,15 @@ pub fn stages_for(mode: &InstallMode, previous: Option<&InstallMode>) -> Vec<Pro
     stages
 }
 
+/// Why a file that was read successfully cannot be installed right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallBlock {
+    /// It contains another app than the one to upgrade, named here.
+    Mismatch(String),
+    /// Another operation on the installed app, named here, has to finish first.
+    Busy(String),
+}
+
 impl Model {
     /// The installed app that `item` would replace, using the same rules as the core.
     #[must_use]
@@ -318,12 +327,55 @@ impl Model {
     }
 
     #[must_use]
+    pub fn install_block(&self, item: &QueueItem) -> Option<InstallBlock> {
+        if let Some(expected) = self.mismatched_target(item) {
+            return Some(InstallBlock::Mismatch(expected.name.clone()));
+        }
+        self.installed_counterpart(item)
+            .filter(|app| self.jobs.busy(app.record.id).is_some())
+            .map(|app| InstallBlock::Busy(app.record.name.clone()))
+    }
+
+    #[must_use]
     pub fn is_installable(&self, item: &QueueItem) -> bool {
-        item.status == ItemStatus::Ready
-            && self.mismatched_target(item).is_none()
-            && self
-                .installed_counterpart(item)
-                .is_none_or(|app| self.jobs.busy(app.record.id).is_none())
+        item.status == ItemStatus::Ready && self.install_block(item).is_none()
+    }
+
+    /// Another file in the queue that contains the same app in a newer version. If the versions
+    /// cannot be compared, the file that was added first wins.
+    #[must_use]
+    pub fn superseded_by(&self, item: &QueueItem) -> Option<&QueueItem> {
+        if !self.is_installable(item) {
+            return None;
+        }
+        let version = |item: &QueueItem| {
+            let meta = item.meta.as_ref();
+            meta.and_then(|meta| meta.version.clone())
+                .unwrap_or_default()
+        };
+        self.install
+            .as_ref()?
+            .items
+            .iter()
+            .filter(|other| self.is_installable(other) && self.is_same_app(item, other))
+            .reduce(|best, other| {
+                if is_newer_version(&version(best), &version(other)) {
+                    other
+                } else {
+                    best
+                }
+            })
+            .filter(|best| best.id != item.id)
+    }
+
+    /// Whether installing both files would replace one with the other.
+    fn is_same_app(&self, a: &QueueItem, b: &QueueItem) -> bool {
+        let installed = |item| self.installed_counterpart(item).map(|app| app.record.id);
+        match (installed(a), installed(b), &a.meta, &b.meta) {
+            (Some(a), Some(b), ..) => a == b,
+            (None, None, Some(a), Some(b)) => a.slug == b.slug || same_name(&a.name, &b.name),
+            _ => false,
+        }
     }
 }
 

@@ -205,6 +205,9 @@ pub struct AppRecord {
     /// Variables from a leading `env KEY=VALUE …` in the AppImage's own `Exec=` line.
     #[serde(default)]
     pub exec_env: BTreeMap<String, String>,
+    /// Whether inspection detected a Qt5 app needing the XCB fallback on Wayland.
+    #[serde(default)]
+    pub recommended_qt_xcb: bool,
     pub launch_profile: LaunchProfile,
     pub installed_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

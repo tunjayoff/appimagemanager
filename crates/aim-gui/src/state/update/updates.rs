@@ -3,7 +3,9 @@
 use super::{Out, failure_details};
 use crate::state::error_text::ErrorText;
 use crate::state::model::{Model, UpdateBatch, UpdateCheckRun, UpdateState};
-use crate::state::msg::{Change, Effect, JobKind, PickFiles, ToastAction, UpdateStamp};
+use crate::state::msg::{
+    Change, Effect, JobKind, PickFiles, RenamedUpdate, ToastAction, UpdateStamp,
+};
 use crate::state::view_model::{display_version, tn};
 use aim_core::i18n::{t, tf};
 use aim_core::model::{AppRecord, UpdateStatus};
@@ -52,6 +54,7 @@ impl Model {
     fn start_check(&mut self, records: Vec<AppRecord>, out: &mut Out) {
         for record in &records {
             if let Some(app) = self.app_mut(record.id) {
+                app.check_error = None;
                 // A known update stays usable while a background check runs.
                 if app.candidate().is_none() {
                     app.update = UpdateState::Checking;
@@ -76,21 +79,20 @@ impl Model {
             .app(stamp.app)
             .map(|app| app.record.name.clone())
             .unwrap_or_default();
-        let state = match result {
-            Ok(UpdateStatus::NoSource) => UpdateState::NoSource,
-            Ok(UpdateStatus::UpToDate) => UpdateState::UpToDate,
-            Ok(UpdateStatus::Available(candidate)) => UpdateState::Available(Box::new(candidate)),
-            Err(e) => UpdateState::Failed(e),
-        };
+        let result = result.map(|status| match status {
+            UpdateStatus::NoSource => UpdateState::NoSource,
+            UpdateStatus::UpToDate => UpdateState::UpToDate,
+            UpdateStatus::Available(candidate) => UpdateState::Available(Box::new(candidate)),
+        });
 
         if let Some(run) = &mut self.check
             && run.pending.remove(&stamp.app)
         {
-            run.with_source += usize::from(state != UpdateState::NoSource);
-            match &state {
-                UpdateState::Available(_) if current => run.found += 1,
-                UpdateState::Failed(e) => run.failed.push((name, e.clone())),
-                _ => {}
+            run.with_source += usize::from(result != Ok(UpdateState::NoSource));
+            match &result {
+                Ok(UpdateState::Available(_)) if current => run.found += 1,
+                Ok(_) => {}
+                Err(e) => run.failed.push((name, e.clone())),
             }
             if run.pending.is_empty()
                 && let Some(run) = self.check.take()
@@ -100,10 +102,15 @@ impl Model {
         }
 
         if let Some(app) = self.app_mut(stamp.app) {
-            if current {
-                app.update = state;
-            } else if app.update == UpdateState::Checking {
+            if app.update == UpdateState::Checking {
                 app.update = UpdateState::Unknown;
+            }
+            if current {
+                match result {
+                    Ok(state) => app.update = state,
+                    // Being offline for a moment does not make a known update go away.
+                    Err(e) => app.check_error = Some(e),
+                }
             }
         }
         out.change(Change::Library);
@@ -169,23 +176,75 @@ impl Model {
                 .push(format!("{} {}", done.record.name, done.record.version)),
             Err(e) => batch.failed.push((name.to_owned(), e.clone())),
         }
-        if batch.pending.is_empty()
-            && let Some(batch) = self.batch.take()
-        {
-            let updated = tn("summary_updated", batch.updated.len());
-            match failure_details(batch.failed.iter().cloned()) {
-                None => out.toast(updated),
-                Some(failures) => {
-                    let failed = tn("summary_failed", batch.failed.len());
-                    let mut details = failures;
-                    if !batch.updated.is_empty() {
-                        details = format!("{updated}: {}\n\n{details}", batch.updated.join(", "));
-                    }
-                    out.error(format!("{updated}, {failed}"), details);
-                }
+        self.report_batch(out);
+        true
+    }
+
+    /// Like [`Self::batch_result`], for an update that the user took back.
+    pub(super) fn batch_cancelled(&mut self, id: Uuid, out: &mut Out) -> bool {
+        let Some(batch) = &mut self.batch else {
+            return false;
+        };
+        if !batch.pending.remove(&id) {
+            return false;
+        }
+        batch.cancelled += 1;
+        self.report_batch(out);
+        true
+    }
+
+    /// Sums up "Update All" once its last app is done.
+    fn report_batch(&mut self, out: &mut Out) {
+        let Some(batch) = self.batch.take_if(|batch| batch.pending.is_empty()) else {
+            return;
+        };
+        let updated = tn("summary_updated", batch.updated.len());
+        let mut parts = vec![updated.clone()];
+        for (key, count) in [
+            ("summary_failed", batch.failed.len()),
+            ("summary_cancelled", batch.cancelled),
+        ] {
+            if count > 0 {
+                parts.push(tn(key, count));
             }
         }
-        true
+        let summary = parts.join(", ");
+        match failure_details(batch.failed.into_iter()) {
+            None => out.toast(summary),
+            Some(mut details) => {
+                if !batch.updated.is_empty() {
+                    details = format!("{updated}: {}\n\n{details}", batch.updated.join(", "));
+                }
+                out.error(summary, details);
+            }
+        }
+    }
+
+    /// Asks whether the downloaded app is the installed one under a new name.
+    pub(super) fn update_renamed(&mut self, app: &AppRecord, update: RenamedUpdate, out: &mut Out) {
+        // "Update All" does not wait for the answer and counts the app as not updated.
+        self.batch_result(app.id, &app.name, &Err(update.reason.clone()), out);
+        out.change(Change::ConfirmRename {
+            app: app.id,
+            name: app.name.clone(),
+            found: update.found.clone(),
+        });
+        if let Some(previous) = self.renamed.insert(app.id, update) {
+            out.effect(Effect::DiscardDownload(previous.file));
+        }
+    }
+
+    pub(super) fn rename_answered(&mut self, id: Uuid, same_app: bool, out: &mut Out) {
+        let Some(RenamedUpdate { file, .. }) = self.renamed.remove(&id) else {
+            return;
+        };
+        match self.app(id) {
+            Some(app) if same_app => {
+                let app = Box::new(app.record.clone());
+                self.enqueue(JobKind::Renamed { app, file }, Some(id), None, out);
+            }
+            _ => out.effect(Effect::DiscardDownload(file)),
+        }
     }
 
     pub(super) fn repair(&mut self, id: Uuid, out: &mut Out) {

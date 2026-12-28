@@ -23,8 +23,8 @@ pub fn inspect_appimage(path: &Path) -> Result<AppImageMetadata> {
     }
 
     let file_size = path.metadata()?.len();
-    let sha256 = compute_sha256(path)?;
     let elf_info = inspect_elf_header(path)?;
+    let sha256 = compute_sha256(path)?;
 
     let fallback_name = derive_name_from_filename(path);
 
@@ -129,10 +129,11 @@ pub(crate) fn hash_slug(unique_hex: &str) -> String {
 }
 
 fn derive_name_from_filename(path: &Path) -> String {
-    let stem = path
+    let raw_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("AppImage");
+    let stem = strip_download_unique_suffix(raw_stem);
     // Strip common architecture/version suffixes like `-1.2.3-x86_64`.
     let cleaned = stem
         .split(['-', '_'])
@@ -153,6 +154,19 @@ fn derive_name_from_filename(path: &Path) -> String {
     }
 }
 
+/// Strips the `-0<32 hex>` uniqueness suffix added by `updater::unique_download_name` so
+/// digit-leading filenames such as `7zip.AppImage` derive the same name before and after download.
+fn strip_download_unique_suffix(stem: &str) -> &str {
+    let Some((prefix, suffix)) = stem.rsplit_once("-0") else {
+        return stem;
+    };
+    if !prefix.is_empty() && suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        prefix
+    } else {
+        stem
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +180,31 @@ mod tests {
         assert_eq!(slug("微信", "/x/微信.AppImage"), "app-01234567");
         assert_eq!(slug("微信", "/x/微信 4.0.AppImage"), "app-01234567");
         assert_eq!(slug("Яндекс", "/x/Яндекс-1.2.AppImage"), "app-01234567");
+    }
+
+    #[test]
+    fn download_unique_suffix_is_stripped_for_digit_leading_names() {
+        let uuid = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        assert_eq!(
+            derive_name_from_filename(Path::new(&format!("/dl/7zip-0{uuid}.AppImage"))),
+            derive_name_from_filename(Path::new("/orig/7zip.AppImage"))
+        );
+        assert_eq!(
+            derive_name_from_filename(Path::new(&format!("/dl/7zip-0{uuid}.AppImage"))),
+            "7zip"
+        );
+        assert_eq!(
+            derive_name_from_filename(Path::new(&format!("/dl/7zip-24.09-0{uuid}.AppImage"))),
+            "7zip-24.09"
+        );
+        assert_eq!(
+            derive_name_from_filename(Path::new(&format!("/dl/Legacy-1.1-0{uuid}.AppImage"))),
+            "Legacy"
+        );
+        // Short numeric suffixes are not 32-hex UUIDs and must not be stripped blindly.
+        assert_eq!(
+            derive_name_from_filename(Path::new("/dl/7zip-0123.AppImage")),
+            "7zip-0123"
+        );
     }
 }

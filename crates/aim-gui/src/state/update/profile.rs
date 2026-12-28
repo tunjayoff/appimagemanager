@@ -6,12 +6,14 @@ use crate::state::error_text::ErrorText;
 use crate::state::model::{Model, UpdateState};
 use crate::state::msg::{Change, Effect, ProfileEdit, ToastAction, UndoEdit};
 use aim_core::i18n::t;
-use aim_core::model::{AppRecord, LeftoverItem};
+use aim_core::model::{AppRecord, LaunchProfile, LeftoverItem, SandboxConfig};
 use uuid::Uuid;
 
 impl Model {
     pub(super) fn edit_profile(&mut self, id: Uuid, edit: ProfileEdit, out: &mut Out) {
-        let sandbox_by_default = self.settings.default_sandbox && self.system.has_bwrap;
+        let Some(defaults) = self.app(id).map(|app| self.default_profile(&app.record)) else {
+            return;
+        };
         let undo_text = match &edit {
             ProfileEdit::EnvRemove(_) => "toast_env_removed",
             ProfileEdit::RemoveFolder(_) => "toast_folder_removed",
@@ -21,7 +23,7 @@ impl Model {
             return;
         };
         let rev = draft.rev;
-        let (change, undo) = draft.apply(edit, sandbox_by_default);
+        let (change, undo) = draft.apply(edit, &defaults);
         if draft.rev != rev {
             out.effect(Effect::DebounceProfile(id, draft.rev));
             out.change(Change::DetailDraft);
@@ -29,6 +31,19 @@ impl Model {
         draft_changed(change, out);
         if let Some(undo) = undo {
             out.toast_with(t(undo_text), ToastAction::Undo(id, undo));
+        }
+    }
+
+    /// The profile that `app` would get if it were installed now.
+    fn default_profile(&self, app: &AppRecord) -> LaunchProfile {
+        LaunchProfile {
+            // Older Qt apps do not start on Wayland without it.
+            force_qt_xcb: app.recommended_qt_xcb,
+            sandbox: SandboxConfig {
+                enabled: self.settings.default_sandbox && self.system.has_bwrap,
+                ..SandboxConfig::default()
+            },
+            ..LaunchProfile::default()
         }
     }
 
@@ -50,9 +65,10 @@ impl Model {
         draft_changed(change, out);
     }
 
-    /// Writes the valid part of a draft unless something else is writing the same record.
+    /// Writes the valid part of a draft. While the app is busy this has to wait, except when the
+    /// window closes: there is no later then, and the core lets only one of the two write at a time.
     pub(super) fn save_draft(&mut self, id: Uuid, out: &mut Out) {
-        let busy = self.jobs.busy(id).is_some();
+        let busy = self.jobs.busy(id).is_some() && (!self.closing || self.jobs.is_uninstalling(id));
         let Some(record) = self.effective_record(id) else {
             return;
         };
@@ -63,13 +79,14 @@ impl Model {
         let Some(draft) = self.drafts.get_mut(&id) else {
             return;
         };
-        if !draft.is_dirty() {
+        if !draft.is_dirty() && !draft.failed {
             return;
         }
         if busy || draft.saving.is_some() {
             draft.flush_pending = true;
         } else if unchanged {
             draft.saved_rev = draft.rev;
+            draft.failed = false;
         } else {
             draft.saving = Some(draft.rev);
             out.effect(Effect::SaveProfile {
@@ -81,6 +98,20 @@ impl Model {
         }
     }
 
+    /// Whether the user made changes that are valid but not written yet.
+    pub(super) fn has_unsaved_edits(&self) -> bool {
+        self.drafts.iter().any(|(id, draft)| {
+            if self.jobs.is_uninstalling(*id) {
+                return false;
+            }
+            let changed = || {
+                let after = self.effective_record(*id);
+                after.as_ref() != self.app(*id).map(|app| &app.record)
+            };
+            draft.saving.is_some() || (draft.is_dirty() && changed())
+        })
+    }
+
     pub(super) fn profile_saved(
         &mut self,
         id: Uuid,
@@ -90,8 +121,9 @@ impl Model {
     ) {
         if let Some(draft) = self.drafts.get_mut(&id) {
             draft.saving = None;
-            // A failed revision is given up as well; retrying forever would block closing.
+            // A failed revision is not dirty either, because retrying forever would block closing.
             draft.saved_rev = rev;
+            draft.failed = result.is_err();
         }
         match result {
             Ok(record) => {
@@ -110,7 +142,7 @@ impl Model {
                 out.change(Change::Library);
             }
             Err(e) => {
-                self.closing = false;
+                self.keep_open(out);
                 out.error(t("toast_profile_failed"), e);
             }
         }
@@ -127,12 +159,10 @@ impl Model {
         }
     }
 
-    /// Keeps drafts with invalid rows, so they are still there when the page is reopened.
+    /// Keeps drafts with invalid rows or unsaved edits, so they are still there when the page is
+    /// reopened.
     pub(super) fn forget_draft_if_done(&mut self, id: Uuid) {
-        if self.ui.detail != Some(id)
-            && self.drafts.get(&id).is_some_and(|draft| {
-                !draft.is_dirty() && draft.saving.is_none() && draft.is_valid()
-            })
+        if self.ui.detail != Some(id) && self.drafts.get(&id).is_some_and(ProfileDraft::is_settled)
         {
             self.drafts.remove(&id);
         }
@@ -149,10 +179,9 @@ impl Model {
             let Some(draft) = self.drafts.get(&id) else {
                 continue;
             };
-            let clean = !draft.is_dirty() && draft.saving.is_none() && draft.is_valid();
             let outdated = draft.build_profile(&record.launch_profile) != record.launch_profile
                 || draft.build_repo(None) != record.custom_update_repo;
-            if clean && outdated {
+            if draft.is_settled() && outdated {
                 self.drafts.insert(id, ProfileDraft::new(&record));
                 if self.ui.detail == Some(id) {
                     out.change(Change::DetailRebuild);
