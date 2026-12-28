@@ -346,7 +346,7 @@ impl InstallContext<'_> {
                 ..ev
             });
         })?;
-        let rel_exec = resolve_extracted_entrypoint(&payload, self.meta)?;
+        let rel_exec = resolve_extracted_entrypoint(&payload, self.meta, false)?;
         write_managed_marker(&payload)?;
         txn.swap_payload(staging, &payload, &final_dir)?;
 
@@ -370,7 +370,7 @@ impl InstallContext<'_> {
                 ..ev
             });
         })?;
-        let rel_exec = resolve_extracted_entrypoint(&staging_dir, meta)?;
+        let rel_exec = resolve_extracted_entrypoint(&staging_dir, meta, true)?;
         let install_dir = Path::new(SYSTEM_APPS_DIR).join(&meta.slug);
 
         let wrapper_source = staging.path().join("wrapper.sh");
@@ -595,11 +595,15 @@ fn require_squashfs_offset(meta: &AppImageMetadata) -> Result<u64> {
     }
 }
 
-fn resolve_extracted_entrypoint(extracted_root: &Path, meta: &AppImageMetadata) -> Result<PathBuf> {
+fn resolve_extracted_entrypoint(
+    extracted_root: &Path,
+    meta: &AppImageMetadata,
+    shared: bool,
+) -> Result<PathBuf> {
     // `is_file` follows symlinks to regular files and rejects directories or broken links.
     if extracted_root.join("AppRun").is_file() {
         let entry = PathBuf::from("AppRun");
-        ensure_owner_executable(&extracted_root.join(&entry))?;
+        ensure_entrypoint_executable(&extracted_root.join(&entry), shared)?;
         return Ok(entry);
     }
 
@@ -626,7 +630,7 @@ fn resolve_extracted_entrypoint(extracted_root: &Path, meta: &AppImageMetadata) 
             for candidate in candidates {
                 let full = extracted_root.join(&candidate);
                 if full.is_file() {
-                    ensure_owner_executable(&full)?;
+                    ensure_entrypoint_executable(&full, shared)?;
                     return Ok(candidate);
                 }
             }
@@ -639,11 +643,18 @@ fn resolve_extracted_entrypoint(extracted_root: &Path, meta: &AppImageMetadata) 
     })
 }
 
-fn ensure_owner_executable(path: &Path) -> Result<()> {
+/// Ensures the extracted entrypoint can be executed: `0o755` for system-wide (`shared`) installs
+/// where files are owned by root, or owner `+x` (`mode | 0o100`) for per-user installs.
+fn ensure_entrypoint_executable(path: &Path, shared: bool) -> Result<()> {
     let meta = fs::metadata(path)?;
     let mode = meta.permissions().mode();
-    if mode & 0o100 == 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o100))?;
+    let desired = if shared {
+        (mode & 0o755) | 0o755
+    } else {
+        mode | 0o100
+    };
+    if mode & 0o777 != desired & 0o777 {
+        fs::set_permissions(path, fs::Permissions::from_mode(desired))?;
     }
     Ok(())
 }
@@ -888,5 +899,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn shared_entrypoint_gets_world_execute_while_user_keeps_owner_only() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let user_file = tmp.path().join("user_apprun");
+        let sys_file = tmp.path().join("sys_apprun");
+        for path in [&user_file, &sys_file] {
+            assert!(fs::write(path, "#!/bin/sh\n").is_ok());
+            assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o644)).is_ok());
+        }
+        assert!(ensure_entrypoint_executable(&user_file, false).is_ok());
+        assert!(ensure_entrypoint_executable(&sys_file, true).is_ok());
+        assert_eq!(
+            fs::metadata(&user_file)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok(),
+            Some(0o744)
+        );
+        assert_eq!(
+            fs::metadata(&sys_file)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok(),
+            Some(0o755)
+        );
     }
 }

@@ -2,20 +2,21 @@ use crate::error::{AimError, Result};
 use crate::integration::bin_entry::{ensure_bin_entry_available, is_managed_bin_entry};
 use crate::integration::desktop::{is_managed_desktop_content, refresh_desktop_database};
 use crate::integration::icons::refresh_icon_cache;
-use crate::ops::transaction::InstallTransaction;
+use crate::ops::transaction::{InstallTransaction, cleanup_abandoned_staging_in};
 use crate::paths::{
-    HELPER_BIN_NAME, MANAGED_MARKER_FILE, SYSTEM_HELPER_PATH, validate_archive_relative_path,
-    validate_symlink_within_root, verify_symlinks_within_root, write_managed_marker,
+    HELPER_BIN_NAME, MANAGED_MARKER_FILE, SYSTEM_HELPER_PATH, normalize_path,
+    validate_archive_relative_path, validate_symlink_within_root, verify_symlinks_within_root,
+    write_managed_marker,
 };
 use crate::privilege::manifest::PrivilegedPlan;
 use crate::privilege::validator::{
-    PrivilegeRoots, ensure_canonical_parent_within, open_source_file_nofollow, validate_plan,
-    validate_plan_with_roots,
+    LEGACY_V1_DESKTOP_PREFIX, PrivilegeRoots, ensure_canonical_parent_within,
+    open_source_file_nofollow, validate_plan, validate_plan_with_roots,
 };
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use tempfile::{NamedTempFile, TempDir};
 use tracing::{info, warn};
@@ -176,6 +177,8 @@ fn apply_install_system(
     }
 
     fs::create_dir_all(&roots.system_apps_dir)?;
+    // Recover/clean any `.tmp*` directory left behind if a previous helper was SIGKILLed.
+    cleanup_abandoned_staging_in(&roots.system_apps_dir);
     ensure_canonical_parent_within(install_dir, &roots.system_apps_dir)?;
     if let Ok(meta) = install_dir.symlink_metadata() {
         if !meta.is_dir() {
@@ -253,25 +256,66 @@ fn apply_uninstall_system(
     desktop_target: Option<&Path>,
     icons: &[PathBuf],
 ) -> Result<()> {
-    if let Some(dir) = install_dir
+    cleanup_abandoned_staging_in(&roots.system_apps_dir);
+
+    // Phase 1: Validate every target BEFORE deleting anything so a rejection never leaves a
+    // partially deleted installation behind.
+    let dir_to_remove = if let Some(dir) = install_dir
         && let Ok(meta) = dir.symlink_metadata()
     {
-        remove_managed_app_dir(roots, dir, &meta)?;
-    }
-    if let Some(bin) = bin_target
+        validate_removable_app_dir(roots, dir, &meta)?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let bin_to_remove = if let Some(bin) = bin_target
         && bin.symlink_metadata().is_ok()
     {
         ensure_canonical_parent_within(bin, &roots.system_bin_dir)?;
         if is_managed_bin_entry(bin, &roots.system_managed_roots(), &[]) {
-            fs::remove_file(bin)?;
+            Some(bin)
         } else {
             warn!("Keeping {}: it is not ours", bin.display());
+            None
         }
-    }
-    if let Some(desk) = desktop_target
+    } else {
+        None
+    };
+
+    let desktop_to_remove = if let Some(desk) = desktop_target
         && let Ok(meta) = desk.symlink_metadata()
     {
-        remove_managed_desktop_file(roots, desk, &meta)?;
+        ensure_desktop_parent_within(roots, desk)?;
+        if is_removable_desktop(roots, desk, &meta) {
+            Some(desk)
+        } else {
+            warn!("Keeping {}: it is not ours", desk.display());
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut icons_to_remove = Vec::new();
+    for icon in icons {
+        if let Ok(meta) = icon.symlink_metadata() {
+            ensure_canonical_parent_within(icon, &roots.system_hicolor_dir)?;
+            if !meta.is_dir() {
+                icons_to_remove.push(icon);
+            }
+        }
+    }
+
+    // Phase 2: All checks passed; apply removals.
+    if let Some(dir) = dir_to_remove {
+        fs::remove_dir_all(dir)?;
+    }
+    if let Some(bin) = bin_to_remove {
+        fs::remove_file(bin)?;
+    }
+    if let Some(desk) = desktop_to_remove {
+        fs::remove_file(desk)?;
         if roots.refresh_caches
             && let Some(parent) = desk.parent()
         {
@@ -279,14 +323,9 @@ fn apply_uninstall_system(
         }
     }
     let mut removed_icons = false;
-    for icon in icons {
-        if let Ok(meta) = icon.symlink_metadata() {
-            ensure_canonical_parent_within(icon, &roots.system_hicolor_dir)?;
-            if !meta.is_dir() {
-                let _ = fs::remove_file(icon);
-                removed_icons = true;
-            }
-        }
+    for icon in icons_to_remove {
+        let _ = fs::remove_file(icon);
+        removed_icons = true;
     }
     if removed_icons && roots.refresh_caches {
         refresh_icon_cache(&roots.system_hicolor_dir);
@@ -296,6 +335,8 @@ fn apply_uninstall_system(
 
 fn apply_remove_orphans(roots: &PrivilegeRoots, paths: &[PathBuf]) -> Result<()> {
     let mut refresh_desktop = false;
+    let mut skipped = Vec::new();
+
     for path in paths {
         let Ok(meta) = path.symlink_metadata() else {
             continue;
@@ -305,20 +346,43 @@ fn apply_remove_orphans(roots: &PrivilegeRoots, paths: &[PathBuf]) -> Result<()>
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
         if is_desktop {
-            remove_managed_desktop_file(roots, path, &meta)?;
-            refresh_desktop = true;
+            ensure_desktop_parent_within(roots, path)?;
+            if is_removable_desktop(roots, path, &meta) {
+                fs::remove_file(path)?;
+                refresh_desktop = true;
+            } else {
+                warn!("Skipping unmanaged desktop file: {}", path.display());
+                skipped.push(path.display().to_string());
+            }
         } else {
-            remove_managed_app_dir(roots, path, &meta)?;
+            match validate_removable_app_dir(roots, path, &meta) {
+                Ok(()) => fs::remove_dir_all(path)?,
+                Err(e) => {
+                    warn!("Skipping orphan directory {}: {e}", path.display());
+                    skipped.push(path.display().to_string());
+                }
+            }
         }
     }
+
     if refresh_desktop && roots.refresh_caches {
         refresh_desktop_database(&roots.system_desktop_dir);
         refresh_desktop_database(&roots.system_desktop_dir_v1);
     }
+    if !skipped.is_empty() {
+        return Err(AimError::PrivilegeValidation(format!(
+            "skipped unmanaged orphan item(s): {}",
+            skipped.join(", ")
+        )));
+    }
     Ok(())
 }
 
-fn remove_managed_app_dir(roots: &PrivilegeRoots, dir: &Path, meta: &fs::Metadata) -> Result<()> {
+fn validate_removable_app_dir(
+    roots: &PrivilegeRoots,
+    dir: &Path,
+    meta: &fs::Metadata,
+) -> Result<()> {
     let (matched_root, is_v2) = if dir.starts_with(&roots.system_apps_dir) {
         (&roots.system_apps_dir, true)
     } else {
@@ -338,36 +402,49 @@ fn remove_managed_app_dir(roots: &PrivilegeRoots, dir: &Path, meta: &fs::Metadat
             dir.display()
         )));
     }
-    fs::remove_dir_all(dir)?;
     Ok(())
 }
 
-fn remove_managed_desktop_file(
-    roots: &PrivilegeRoots,
-    desk: &Path,
-    meta: &fs::Metadata,
-) -> Result<()> {
+fn ensure_desktop_parent_within(roots: &PrivilegeRoots, desk: &Path) -> Result<()> {
     let matched_root = if desk.starts_with(&roots.system_desktop_dir) {
         &roots.system_desktop_dir
     } else {
         &roots.system_desktop_dir_v1
     };
-    ensure_canonical_parent_within(desk, matched_root)?;
-    if !meta.is_file() {
-        return Err(AimError::PrivilegeValidation(format!(
-            "refusing to remove non-regular desktop file: {}",
-            desk.display()
-        )));
+    ensure_canonical_parent_within(desk, matched_root)
+}
+
+/// Returns `true` if `desk` is a managed `.desktop` file we may safely delete: either a regular
+/// file carrying our managed marker, or a v1 `appimagekit_*.desktop` symlink pointing into
+/// `/opt/appimage-manager-apps` (even if dangling).
+fn is_removable_desktop(roots: &PrivilegeRoots, desk: &Path, meta: &fs::Metadata) -> bool {
+    if meta.is_file() {
+        return fs::read_to_string(desk).is_ok_and(|content| is_managed_desktop_content(&content));
     }
-    let content = fs::read_to_string(desk)?;
-    if !is_managed_desktop_content(&content) {
-        return Err(AimError::PrivilegeValidation(format!(
-            "refusing to remove unmanaged desktop file: {}",
-            desk.display()
-        )));
+    if meta.is_symlink() {
+        return is_v1_managed_desktop_symlink(roots, desk);
     }
-    fs::remove_file(desk)?;
-    Ok(())
+    false
+}
+
+fn is_v1_managed_desktop_symlink(roots: &PrivilegeRoots, desk: &Path) -> bool {
+    let is_v1_name = desk
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(LEGACY_V1_DESKTOP_PREFIX));
+    if !is_v1_name {
+        return false;
+    }
+    let Ok(link) = fs::read_link(desk) else {
+        return false;
+    };
+    let target = desk.parent().unwrap_or(Path::new("/")).join(link);
+    let has_parent_dir = target.components().any(|c| c == Component::ParentDir);
+    if !has_parent_dir && target.starts_with(&roots.system_apps_dir_v1) {
+        return true;
+    }
+    fs::canonicalize(&target)
+        .is_ok_and(|resolved| resolved.starts_with(normalize_path(&roots.system_apps_dir_v1)))
 }
 
 fn has_managed_marker(dir: &Path) -> bool {

@@ -9,8 +9,12 @@ use std::path::{Component, Path, PathBuf};
 
 const SYSTEM_DESKTOP_DIR_V1: &str = "/usr/share/applications";
 const MANAGED_DESKTOP_PREFIX: &str = "appimagemanager-";
-const LEGACY_V1_DESKTOP_PREFIX: &str = "appimagekit_";
+pub(crate) const LEGACY_V1_DESKTOP_PREFIX: &str = "appimagekit_";
 const MANAGED_ICON_PREFIX: &str = "appimagemanager-";
+
+/// Linux `O_NONBLOCK` (`0o4000` on x86, x86_64, arm, aarch64, riscv64, ppc64, s390x, loongarch64).
+/// Prevents opening a FIFO source from hanging indefinitely before `fstat` checks its type.
+const O_NONBLOCK: i32 = 0o4_000;
 
 // Linux `fcntl.h` open flags differ by architecture (`asm-generic` vs `arm`/`arm64`/`ppc`).
 #[cfg(any(
@@ -199,12 +203,13 @@ pub fn validate_plan_with_roots(plan: &PrivilegedPlan, roots: &PrivilegeRoots) -
     Ok(())
 }
 
-/// Opens a regular source file with `O_NOFOLLOW` and verifies file type and optional UID ownership.
+/// Opens a regular source file with `O_NOFOLLOW | O_NONBLOCK` and verifies file type and
+/// optional UID ownership without blocking on FIFOs.
 pub(crate) fn open_source_file_nofollow(path: &Path, expected_uid: Option<u32>) -> Result<File> {
     ensure_no_traversal(path)?;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
         .map_err(|e| {
             AimError::PrivilegeValidation(format!(
@@ -231,12 +236,12 @@ pub(crate) fn open_source_file_nofollow(path: &Path, expected_uid: Option<u32>) 
     Ok(file)
 }
 
-/// Validates that `path` is a real directory (not a symlink) and matches `expected_uid` if set.
+/// Validates that `path` is a real directory (not a symlink or FIFO) and matches `expected_uid` if set.
 pub(crate) fn ensure_source_dir(path: &Path, expected_uid: Option<u32>) -> Result<()> {
     ensure_no_traversal(path)?;
     let dir = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW | O_DIRECTORY)
+        .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
         .open(path)
         .map_err(|e| {
             AimError::PrivilegeValidation(format!(
@@ -567,5 +572,23 @@ mod tests {
         assert!(ensure_source_dir(&real_dir, Some(wrong_uid)).is_err());
         assert!(ensure_source_dir(&link_dir, Some(my_uid)).is_err());
         assert!(ensure_source_dir(&real_file, Some(my_uid)).is_err());
+
+        // A FIFO must be rejected immediately without blocking for a writer.
+        let fifo = tmp.path().join("source.fifo");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let started = std::time::Instant::now();
+            assert!(matches!(
+                open_source_file_nofollow(&fifo, Some(my_uid)),
+                Err(AimError::PrivilegeValidation(_))
+            ));
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "opening FIFO source blocked"
+            );
+        }
     }
 }

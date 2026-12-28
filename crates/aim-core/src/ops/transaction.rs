@@ -164,18 +164,24 @@ pub(crate) fn remove_abandoned_staging(paths: &AppPaths, lock: &OperationLock) {
         return;
     }
     for root in [&paths.user_apps_dir, &paths.library_dir] {
-        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-            if !is_staging_name(&entry.file_name()) {
-                continue;
-            }
-            let path = entry.path();
-            match restore_backup(&path, root).and_then(|()| remove_any(&path)) {
-                Ok(()) => info!(
-                    "Removed the remains of an interrupted install: {}",
-                    path.display()
-                ),
-                Err(e) => warn!("Could not remove {}: {e}", path.display()),
-            }
+        cleanup_abandoned_staging_in(root);
+    }
+}
+
+/// Restores any interrupted backup inside `.tmp*` staging directories under `root` and deletes
+/// the abandoned staging directories.
+pub(crate) fn cleanup_abandoned_staging_in(root: &Path) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        if !is_staging_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        match restore_backup(&path, root).and_then(|()| remove_any(&path)) {
+            Ok(()) => info!(
+                "Removed the remains of an interrupted install: {}",
+                path.display()
+            ),
+            Err(e) => warn!("Could not remove {}: {e}", path.display()),
         }
     }
 }
