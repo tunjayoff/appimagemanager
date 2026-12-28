@@ -6,7 +6,9 @@ use which::which;
 
 const LIBFUSE2_SONAME: &str = "libfuse.so.2";
 
-/// Collects non-intrusive system diagnostics without invoking external tools like `lsb_release`.
+/// Collects non-intrusive system diagnostics from `/etc/os-release`, `/proc`, `PATH`, and
+/// standard library directories (falling back to `ldconfig -p` only if `libfuse.so.2` is not
+/// found directly on disk).
 #[must_use]
 pub fn collect_diagnostics() -> SystemDiagnostics {
     let os_pretty_name = read_os_pretty_name().unwrap_or_else(|| "Linux".to_owned());

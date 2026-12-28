@@ -32,7 +32,8 @@ lint:
 fmt:
 	cargo fmt --all
 
-install-user: build completions
+install-user: build
+	$(MAKE) completions
 	install -Dm755 target/release/appimagemanager $(PREFIX)/bin/appimagemanager
 	install -Dm755 target/release/appimagemanager-helper $(PREFIX)/lib/appimagemanager/appimagemanager-helper
 	install -d "$(PREFIX)/share/applications"

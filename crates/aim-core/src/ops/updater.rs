@@ -30,11 +30,34 @@ pub struct GitHubReleaseSource {
     pub asset_pattern: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseChannel<'a> {
+    Latest,
+    LatestPre,
+    LatestAll,
+    Tag(&'a str),
+}
+
+impl GitHubReleaseSource {
+    fn channel(&self) -> ReleaseChannel<'_> {
+        match self.tag.as_deref() {
+            None => ReleaseChannel::Latest,
+            Some(t) if t.eq_ignore_ascii_case("latest-pre") => ReleaseChannel::LatestPre,
+            Some(t) if t.eq_ignore_ascii_case("latest-all") => ReleaseChannel::LatestAll,
+            Some(t) => ReleaseChannel::Tag(t),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     html_url: Option<String>,
     body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     assets: Vec<GitHubAsset>,
 }
 
@@ -159,16 +182,38 @@ fn is_valid_tag(tag: &str) -> bool {
 
 fn release_api_url(api_base: &str, source: &GitHubReleaseSource) -> String {
     let base = api_base.trim_end_matches('/');
-    match &source.tag {
-        Some(tag) => format!(
-            "{base}/repos/{}/{}/releases/tags/{tag}",
-            source.owner, source.repo
-        ),
-        None => format!(
+    match source.channel() {
+        ReleaseChannel::Latest => format!(
             "{base}/repos/{}/{}/releases/latest",
             source.owner, source.repo
         ),
+        ReleaseChannel::LatestPre | ReleaseChannel::LatestAll => format!(
+            "{base}/repos/{}/{}/releases?per_page=30",
+            source.owner, source.repo
+        ),
+        ReleaseChannel::Tag(tag) => format!(
+            "{base}/repos/{}/{}/releases/tags/{tag}",
+            source.owner, source.repo
+        ),
     }
+}
+
+async fn send_github_request(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+) -> Result<reqwest::Response> {
+    let mut request = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    request
+        .send()
+        .await
+        .map_err(|e| AimError::Network(e.to_string()))
 }
 
 fn github_token() -> Option<String> {
@@ -236,24 +281,21 @@ async fn check_app_update_with(
     };
 
     let url = release_api_url(api_base, &source);
+    let repo_slug = format!("{}/{}", source.owner, source.repo);
     debug!("Checking GitHub release for '{}': {url}", app.name);
 
-    let mut request = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        request = request.bearer_auth(token);
+    let token = token.map(str::trim).filter(|t| !t.is_empty());
+    let mut resp = send_github_request(client, &url, token).await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && token.is_some() {
+        warn!(
+            "GitHub API rejected token with 401 Unauthorized for {repo_slug}; \
+             retrying without authentication"
+        );
+        resp = send_github_request(client, &url, None).await?;
     }
-
-    let resp = request
-        .send()
-        .await
-        .map_err(|e| AimError::Network(e.to_string()))?;
 
     let status = resp.status();
     if !status.is_success() {
-        let repo_slug = format!("{}/{}", source.owner, source.repo);
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(AimError::ReleaseNotFound {
                 repo: repo_slug,
@@ -273,10 +315,38 @@ async fn check_app_update_with(
         )));
     }
 
-    let release: GitHubRelease = resp
-        .json()
-        .await
-        .map_err(|e| AimError::Network(format!("invalid GitHub release JSON: {e}")))?;
+    let release: GitHubRelease = match source.channel() {
+        ReleaseChannel::Latest | ReleaseChannel::Tag(_) => resp
+            .json()
+            .await
+            .map_err(|e| AimError::Network(format!("invalid GitHub release JSON: {e}")))?,
+        ReleaseChannel::LatestPre => {
+            let releases: Vec<GitHubRelease> = resp
+                .json()
+                .await
+                .map_err(|e| AimError::Network(format!("invalid GitHub release JSON: {e}")))?;
+            releases
+                .into_iter()
+                .find(|r| !r.draft && r.prerelease)
+                .ok_or_else(|| AimError::ReleaseNotFound {
+                    repo: repo_slug,
+                    tag: source.tag.clone(),
+                })?
+        }
+        ReleaseChannel::LatestAll => {
+            let releases: Vec<GitHubRelease> = resp
+                .json()
+                .await
+                .map_err(|e| AimError::Network(format!("invalid GitHub release JSON: {e}")))?;
+            releases
+                .into_iter()
+                .find(|r| !r.draft)
+                .ok_or_else(|| AimError::ReleaseNotFound {
+                    repo: repo_slug,
+                    tag: source.tag.clone(),
+                })?
+        }
+    };
 
     evaluate_release(app, release, source.asset_pattern.as_deref())
 }
@@ -424,13 +494,22 @@ where
     .await
 }
 
+/// Produces a unique filename in the downloads directory without changing the name derived
+/// from the filename (e.g. Type 1 AppImages): the unique suffix starts with a digit (`0<uuid>`)
+/// so `derive_name_from_filename` stops before it.
 fn unique_download_name(asset_name: &str) -> String {
     let safe_name = Path::new(asset_name)
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
         .unwrap_or("update.AppImage");
-    format!("{}-{safe_name}", uuid::Uuid::new_v4().simple())
+    let unique = format!("0{}", uuid::Uuid::new_v4().simple());
+    match safe_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}-{unique}.{ext}")
+        }
+        _ => format!("{safe_name}-{unique}"),
+    }
 }
 
 async fn download_update_asset_with<F>(
@@ -506,6 +585,14 @@ where
     }
     file.flush().await?;
     drop(file);
+
+    if let Some(expected_size) = candidate.asset_size
+        && downloaded != expected_size
+    {
+        return Err(AimError::Network(format!(
+            "download incomplete: received {downloaded} bytes, expected {expected_size} bytes"
+        )));
+    }
 
     if let (Some(expected), Some(h)) = (&candidate.expected_sha256, hasher) {
         let actual = hex::encode(h.finalize());
@@ -1047,6 +1134,8 @@ mod tests {
                 tag_name: tag.into(),
                 html_url: None,
                 body: None,
+                draft: false,
+                prerelease: false,
                 assets: vec![asset("Demo.AppImage", digest)],
             };
             evaluate_release(&app(version, Some("aa")), release, None)
@@ -1109,11 +1198,9 @@ mod tests {
         build_http_client(false).unwrap_or_else(|e| panic!("client: {e}"))
     }
 
-    /// Serves one raw HTTP response and returns `(base_url, captured_request_receiver)`.
-    fn serve_raw_once(
-        status_line: &'static str,
-        extra_headers: &'static str,
-        body: Vec<u8>,
+    /// Serves a sequence of raw HTTP responses and returns `(base_url, captured_requests_receiver)`.
+    fn serve_raw_sequence(
+        responses: Vec<(&'static str, &'static str, Vec<u8>)>,
     ) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{Read, Write};
         let listener =
@@ -1123,20 +1210,31 @@ mod tests {
             .unwrap_or_else(|e| panic!("addr: {e}"));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let _ = tx.send(req);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(&body);
+            for (status_line, extra_headers, body) in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = tx.send(req);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                }
             }
         });
         (format!("http://{addr}"), rx)
+    }
+
+    /// Serves one raw HTTP response and returns `(base_url, captured_request_receiver)`.
+    fn serve_raw_once(
+        status_line: &'static str,
+        extra_headers: &'static str,
+        body: Vec<u8>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        serve_raw_sequence(vec![(status_line, extra_headers, body)])
     }
 
     /// Serves one HTTP 200 response with the given body and announced length.
@@ -1380,6 +1478,21 @@ mod tests {
         ));
         assert_eq!(files(), Some(0));
 
+        // Streamed body shorter than candidate.asset_size without Content-Length is rejected.
+        let short_stream = candidate(serve_without_length(b"abc"), Some(1000), None);
+        assert!(matches!(
+            download_update_asset_with(
+                &short_stream,
+                tmp.path(),
+                &client,
+                MAX_DOWNLOAD_BYTES,
+                |_| {}
+            )
+            .await,
+            Err(AimError::Network(_))
+        ));
+        assert_eq!(files(), Some(0));
+
         // Two valid downloads of the same asset get unique filenames and do not overwrite each other.
         let sha_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let good1 = candidate(serve_once(b"abc", 3), Some(3), Some(sha_abc));
@@ -1404,5 +1517,201 @@ mod tests {
             Some(b"abc".as_slice())
         );
         assert_eq!(files(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn check_app_update_supports_latest_pre_latest_all_and_401_fallback() {
+        let client = test_http_client();
+        let make_release = |tag: &str, draft: bool, prerelease: bool| {
+            serde_json::json!({
+                "tag_name": tag,
+                "draft": draft,
+                "prerelease": prerelease,
+                "assets": [{
+                    "name": "Demo.AppImage",
+                    "browser_download_url": format!("https://github.com/owner/repo/releases/download/{tag}/Demo.AppImage"),
+                    "size": 512,
+                    "digest": null
+                }]
+            })
+        };
+
+        // latest-pre skips drafts and stable releases, picking the newest non-draft prerelease.
+        let list_for_pre = serde_json::json!([
+            make_release("v3.0.0-alpha.1", true, true),
+            make_release("v2.1.0", false, false),
+            make_release("v2.0.0-rc.1", false, true),
+            make_release("v1.9.0-rc.1", false, true),
+        ])
+        .to_string();
+        let (base, rx) = serve_raw_once(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            list_for_pre.into_bytes(),
+        );
+        let mut pre_app = app("1.0.0", None);
+        pre_app.update_info =
+            Some("gh-releases-zsync|owner|repo|latest-pre|Demo*.AppImage.zsync".into());
+        let status = check_app_update_with(&pre_app, &client, &base, None)
+            .await
+            .unwrap_or_else(|e| panic!("latest-pre: {e}"));
+        assert!(matches!(
+            status,
+            UpdateStatus::Available(ref c) if c.latest_version == "2.0.0-rc.1"
+        ));
+        let req = rx.recv().unwrap_or_else(|e| panic!("req: {e}"));
+        assert!(
+            req.starts_with("GET /repos/owner/repo/releases?per_page=30 HTTP/1.1"),
+            "unexpected request: {req}"
+        );
+
+        // latest-pre with only stable releases returns ReleaseNotFound.
+        let only_stable = serde_json::json!([make_release("v2.1.0", false, false)]).to_string();
+        let (base, _) = serve_raw_once(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            only_stable.into_bytes(),
+        );
+        let err = check_app_update_with(&pre_app, &client, &base, None).await;
+        assert!(matches!(
+            err,
+            Err(AimError::ReleaseNotFound { ref repo, ref tag })
+                if repo == "owner/repo" && tag.as_deref() == Some("latest-pre")
+        ));
+
+        // latest-all skips drafts and picks the newest release (stable or prerelease).
+        let list_for_all = serde_json::json!([
+            make_release("v3.0.0", true, false),
+            make_release("v2.2.0-beta.1", false, true),
+            make_release("v2.1.0", false, false),
+        ])
+        .to_string();
+        let (base, rx) = serve_raw_once(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            list_for_all.into_bytes(),
+        );
+        let mut all_app = app("1.0.0", None);
+        all_app.update_info =
+            Some("gh-releases-zsync|owner|repo|latest-all|Demo*.AppImage.zsync".into());
+        let status = check_app_update_with(&all_app, &client, &base, None)
+            .await
+            .unwrap_or_else(|e| panic!("latest-all: {e}"));
+        assert!(matches!(
+            status,
+            UpdateStatus::Available(ref c) if c.latest_version == "2.2.0-beta.1"
+        ));
+        let req = rx.recv().unwrap_or_else(|e| panic!("req: {e}"));
+        assert!(
+            req.starts_with("GET /repos/owner/repo/releases?per_page=30 HTTP/1.1"),
+            "unexpected request: {req}"
+        );
+
+        // latest-all with only drafts returns ReleaseNotFound.
+        let only_drafts = serde_json::json!([make_release("v3.0.0", true, false)]).to_string();
+        let (base, _) = serve_raw_once(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            only_drafts.into_bytes(),
+        );
+        let err = check_app_update_with(&all_app, &client, &base, None).await;
+        assert!(matches!(
+            err,
+            Err(AimError::ReleaseNotFound { ref repo, ref tag })
+                if repo == "owner/repo" && tag.as_deref() == Some("latest-all")
+        ));
+
+        // Expired/invalid token returning 401 is retried once without Authorization header.
+        let single_release = make_release("v2.5.0", false, false).to_string();
+        let (base, rx) = serve_raw_sequence(vec![
+            ("401 Unauthorized", "", b"{}".to_vec()),
+            (
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                single_release.into_bytes(),
+            ),
+        ]);
+        let mut pub_app = app("1.0.0", None);
+        pub_app.custom_update_repo = Some("owner/repo".into());
+        let status = check_app_update_with(&pub_app, &client, &base, Some("expired-token"))
+            .await
+            .unwrap_or_else(|e| panic!("401 fallback: {e}"));
+        assert!(matches!(
+            status,
+            UpdateStatus::Available(ref c) if c.latest_version == "2.5.0"
+        ));
+        let first_req = rx.recv().unwrap_or_else(|e| panic!("req 1: {e}"));
+        let second_req = rx.recv().unwrap_or_else(|e| panic!("req 2: {e}"));
+        assert!(
+            first_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer expired-token"),
+            "first request should include token: {first_req}"
+        );
+        assert!(
+            !second_req.to_ascii_lowercase().contains("authorization:"),
+            "retry request must omit token: {second_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn downloaded_filename_preserves_derived_app_name() {
+        // Minimal valid 64-byte Type 1 AppImage (ELF64 LE + "AI\x01" magic): its name comes
+        // solely from the filename via `derive_name_from_filename`.
+        static TYPE1_BYTES: [u8; 64] = {
+            let mut buf = [0u8; 64];
+            buf[0] = 0x7f;
+            buf[1] = b'E';
+            buf[2] = b'L';
+            buf[3] = b'F';
+            buf[4] = 2; // ELF64
+            buf[5] = 1; // little-endian
+            buf[8] = b'A';
+            buf[9] = b'I';
+            buf[10] = 1; // Type 1
+            buf
+        };
+
+        let client = test_http_client();
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+        for (asset_name, expected_name, expected_slug) in [
+            ("Legacy.AppImage", "Legacy", "legacy"),
+            ("Legacy-1.1-x86_64.AppImage", "Legacy", "legacy"),
+            ("My-Cool_App-2.0.AppImage", "My Cool App", "my-cool-app"),
+        ] {
+            let candidate = UpdateCandidate {
+                app_id: uuid::Uuid::nil(),
+                app_name: expected_name.into(),
+                current_version: "1.0".into(),
+                latest_version: "1.1".into(),
+                download_url: serve_once(&TYPE1_BYTES, TYPE1_BYTES.len()),
+                asset_name: asset_name.into(),
+                asset_size: Some(TYPE1_BYTES.len() as u64),
+                release_url: None,
+                release_notes: None,
+                expected_sha256: None,
+            };
+            let path = download_update_asset_with(
+                &candidate,
+                tmp.path(),
+                &client,
+                MAX_DOWNLOAD_BYTES,
+                |_| {},
+            )
+            .await
+            .unwrap_or_else(|e| panic!("download {asset_name}: {e}"));
+            assert!(
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".appimage")),
+                "downloaded path should keep .AppImage extension: {}",
+                path.display()
+            );
+            let meta = crate::appimage::inspect_appimage(&path)
+                .unwrap_or_else(|e| panic!("inspect {}: {e}", path.display()));
+            assert_eq!(meta.name, expected_name, "for asset {asset_name}");
+            assert_eq!(meta.slug, expected_slug, "for asset {asset_name}");
+        }
     }
 }
