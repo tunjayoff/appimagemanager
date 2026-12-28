@@ -23,8 +23,8 @@ pub fn inspect_appimage(path: &Path) -> Result<AppImageMetadata> {
     }
 
     let file_size = path.metadata()?.len();
-    let sha256 = compute_sha256(path)?;
     let elf_info = inspect_elf_header(path)?;
+    let sha256 = compute_sha256(path)?;
 
     let fallback_name = derive_name_from_filename(path);
 

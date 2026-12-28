@@ -4,16 +4,17 @@ use aim_core::appimage::{extract_squashfs_to, inspect_appimage};
 use aim_core::integration::bin_entry::build_wrapper_script;
 use aim_core::integration::desktop::{manager_exec_command, update_desktop_exec_in_place};
 use aim_core::integration::launcher::{build_launch_plan, launch_app};
-use aim_core::model::{AppRecord, InstallMode, LeftoverKind, Settings};
+use aim_core::model::{AppRecord, IconFormat, InstallMode, LeftoverKind, Settings};
 use aim_core::ops::{
     InstallOptions, InstallResult, check_app_health, disk_usage, find_user_data_leftovers,
     install_appimage, remove_leftovers, remove_stale_downloads, scan_maintenance, uninstall_app,
 };
+use aim_core::privilege::{PrivilegeRoots, PrivilegedPlan, execute_manifest_with_roots};
 use aim_core::{AimError, AppPaths, Database, Result, migrate_v1_if_present};
 use backhand::{FilesystemWriter, NodeHeader};
 use std::fs;
 use std::io::Cursor;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -1137,4 +1138,861 @@ fn l2_an_upgrade_killed_between_its_two_renames_gets_the_old_version_back() {
     ok(scan_maintenance(&env.paths, &env.db));
     assert!(check_app_health(&app).is_ok());
     assert!(!staging.exists());
+}
+
+// --- Paket 1 (P1.1, P1.2) & P2.4 Security and ELF/SquashFS Regressions ------------------------
+
+#[test]
+fn p1_1_archive_aim_managed_symlink_and_chained_escapes_are_blocked() {
+    let env = Env::new();
+    let bashrc = env.paths.home_dir.join(".bashrc");
+    write(&bashrc, "ORIGINAL_BASHRC=1\n");
+
+    // K1: chained relative symlink + `.aim_managed` symlink targeting `~/.bashrc`.
+    let mut k1 = Fixture::new("EvilK1", "1");
+    for d in ["a", "a/b", "a/b/c", "a/b/c/d", "a/b/c/d/e", "a/b/c/d/e/f"] {
+        k1 = k1.dir(d, 0o755);
+    }
+    let k1_img = k1
+        .link("a/b/c/d/e/f/r", "../../../../../..")
+        .link(".aim_managed", "a/b/c/d/e/f/r/../../../../../../.bashrc")
+        .build(&env.path("k1.AppImage"));
+    assert!(matches!(
+        env.install(&k1_img, InstallMode::ExtractUser),
+        Err(AimError::PathTraversal(_))
+    ));
+    assert_eq!(read(&bashrc), "ORIGINAL_BASHRC=1\n");
+
+    // Root-level regular `.aim_managed` from archive must also be rejected.
+    let fake_marker = Fixture::new("FakeMarker", "1")
+        .file(".aim_managed", 0o644, "spoofed")
+        .build(&env.path("fake_marker.AppImage"));
+    assert!(matches!(
+        env.install(&fake_marker, InstallMode::ExtractUser),
+        Err(AimError::PathTraversal(_))
+    ));
+
+    // Y1: chained symlink escape without duplicate names.
+    let y1_img = Fixture::new("EvilY1", "1")
+        .dir("a", 0o755)
+        .dir("a/b", 0o755)
+        .link("a/b/r", "../..")
+        .link("esc", "a/b/r/../..")
+        .build(&env.path("y1.AppImage"));
+    assert!(matches!(
+        env.install(&y1_img, InstallMode::ExtractUser),
+        Err(AimError::PathTraversal(_))
+    ));
+
+    // Y1 dangling chained symlink escape.
+    let y1_dangling = Fixture::new("EvilY1Dangling", "1")
+        .dir("a", 0o755)
+        .dir("a/b", 0o755)
+        .link("a/b/r", "../..")
+        .link("esc", "a/b/r/../../nonexistent_outside")
+        .build(&env.path("y1_dangling.AppImage"));
+    assert!(matches!(
+        env.install(&y1_dangling, InstallMode::ExtractUser),
+        Err(AimError::PathTraversal(_))
+    ));
+
+    // Legitimate internal relative symlinks (both existing and dangling) remain allowed.
+    let good_img = Fixture::new("GoodLinks", "1")
+        .dir("usr", 0o755)
+        .dir("usr/bin", 0o755)
+        .dir("usr/lib", 0o755)
+        .file("usr/lib/tool", 0o755, "bin")
+        .link("usr/bin/tool", "../lib/tool")
+        .link("usr/bin/dangling", "../lib/optional")
+        .build(&env.path("good_links.AppImage"));
+    let installed = ok(env.install(&good_img, InstallMode::ExtractUser));
+    assert!(installed.install_path.join("usr/bin/tool").is_file());
+}
+
+fn test_privilege_roots(base: &Path, expected_uid: Option<u32>) -> PrivilegeRoots {
+    PrivilegeRoots {
+        system_apps_dir: base.join("opt/appimage-manager"),
+        system_apps_dir_v1: base.join("opt/appimage-manager-apps"),
+        system_bin_dir: base.join("usr/local/bin"),
+        system_desktop_dir: base.join("usr/local/share/applications"),
+        system_desktop_dir_v1: base.join("usr/share/applications"),
+        system_hicolor_dir: base.join("usr/share/icons/hicolor"),
+        expected_source_uid: expected_uid,
+        refresh_caches: false,
+    }
+}
+
+fn write_manifest(dir: &Path, name: &str, plan: &PrivilegedPlan) -> PathBuf {
+    let path = dir.join(name);
+    let json = ok(serde_json::to_vec_pretty(plan));
+    ok(fs::write(&path, json));
+    path
+}
+
+#[test]
+fn p1_2_helper_install_atomic_upgrade_rollback_and_uninstall_lifecycle() {
+    let tmp = ok(TempDir::new());
+    let my_uid = ok(fs::metadata(tmp.path())).uid();
+    let roots = test_privilege_roots(tmp.path(), Some(my_uid));
+    let stage = tmp.path().join("stage");
+    ok(fs::create_dir_all(&stage));
+
+    let prepare_release = |ver: &str| {
+        let root = stage.join(ver);
+        let payload = root.join("payload");
+        write(&payload.join("AppRun"), &format!("#!/bin/sh\necho {ver}\n"));
+        ok(fs::set_permissions(
+            payload.join("AppRun"),
+            fs::Permissions::from_mode(0o755),
+        ));
+        let wrapper = root.join("wrapper.sh");
+        write(
+            &wrapper,
+            &format!("#!/bin/sh\n# Managed by AppImage Manager\necho {ver}\n"),
+        );
+        // Set permissive/special bits on wrapper source to verify atomic copy drops them.
+        ok(fs::set_permissions(
+            &wrapper,
+            fs::Permissions::from_mode(0o777),
+        ));
+        let desktop = root.join("entry.desktop");
+        write(
+            &desktop,
+            &format!(
+                "[Desktop Entry]\nType=Application\nName=Demo {ver}\nX-AppImageManager-Managed=true\n"
+            ),
+        );
+        let icon = root.join("icon.png");
+        write(&icon, &format!("png-{ver}"));
+        (payload, wrapper, desktop, icon)
+    };
+
+    let install_dir = roots.system_apps_dir.join("demo");
+    let bin_target = roots.system_bin_dir.join("demo");
+    let desktop_target = roots
+        .system_desktop_dir
+        .join("appimagemanager-demo.desktop");
+    let icon_target = roots
+        .system_hicolor_dir
+        .join("128x128/apps/appimagemanager-demo.png");
+
+    // Plant a symlink at desktop_target pointing to an outside file to ensure atomic rename
+    // never follows the symlink.
+    let outside_victim = tmp.path().join("outside_victim");
+    write(&outside_victim, "DO_NOT_TOUCH");
+    ok(fs::create_dir_all(&roots.system_desktop_dir));
+    ok(symlink(&outside_victim, &desktop_target));
+
+    // 1. Fresh install v1
+    let (p1, w1, d1, i1) = prepare_release("v1");
+    let m1 = write_manifest(
+        &stage,
+        "install_v1.json",
+        &PrivilegedPlan::InstallSystem {
+            staging_dir: p1,
+            install_dir: install_dir.clone(),
+            wrapper_source: w1,
+            bin_target: bin_target.clone(),
+            desktop_source: d1,
+            desktop_target: desktop_target.clone(),
+            icons: vec![(i1, icon_target.clone())],
+        },
+    );
+    ok(execute_manifest_with_roots(&m1, &roots));
+    assert_eq!(read(&outside_victim), "DO_NOT_TOUCH");
+    assert_eq!(mode_of(&bin_target), 0o755);
+    assert_eq!(mode_of(&desktop_target), 0o644);
+    assert_eq!(mode_of(&icon_target), 0o644);
+    assert!(read(&install_dir.join("AppRun")).contains("v1"));
+    assert!(install_dir.join(".aim_managed").is_file());
+    assert_eq!(ok(fs::read_dir(&roots.system_apps_dir)).count(), 1);
+
+    // 2. Mid-upgrade rollback: block icon target with a directory so InstallSystem fails AFTER
+    //    `install_dir`, `bin_target`, and `desktop_target` have already been swapped.
+    ok(fs::remove_file(&icon_target));
+    ok(fs::create_dir_all(icon_target.join("blocker")));
+    let (p2_fail, w2_fail, d2_fail, i2_fail) = prepare_release("v2_fail");
+    let m2_fail = write_manifest(
+        &stage,
+        "install_v2_fail.json",
+        &PrivilegedPlan::InstallSystem {
+            staging_dir: p2_fail,
+            install_dir: install_dir.clone(),
+            wrapper_source: w2_fail,
+            bin_target: bin_target.clone(),
+            desktop_source: d2_fail,
+            desktop_target: desktop_target.clone(),
+            icons: vec![(i2_fail, icon_target.clone())],
+        },
+    );
+    assert!(execute_manifest_with_roots(&m2_fail, &roots).is_err());
+    // Previous v1 installation, wrapper, and desktop entry must be completely restored.
+    assert!(read(&install_dir.join("AppRun")).contains("v1"));
+    assert!(read(&bin_target).contains("v1"));
+    assert!(read(&desktop_target).contains("Demo v1"));
+    assert_eq!(ok(fs::read_dir(&roots.system_apps_dir)).count(), 1);
+
+    // 3. Successful upgrade to v2 after clearing blocker
+    ok(fs::remove_dir_all(&icon_target));
+    let (p2, w2, d2, i2) = prepare_release("v2");
+    let m2 = write_manifest(
+        &stage,
+        "install_v2.json",
+        &PrivilegedPlan::InstallSystem {
+            staging_dir: p2,
+            install_dir: install_dir.clone(),
+            wrapper_source: w2,
+            bin_target: bin_target.clone(),
+            desktop_source: d2,
+            desktop_target: desktop_target.clone(),
+            icons: vec![(i2, icon_target.clone())],
+        },
+    );
+    ok(execute_manifest_with_roots(&m2, &roots));
+    assert!(read(&install_dir.join("AppRun")).contains("v2"));
+    assert!(read(&bin_target).contains("v2"));
+    assert_eq!(read(&icon_target), "png-v2");
+    assert_eq!(ok(fs::read_dir(&roots.system_apps_dir)).count(), 1);
+
+    // 4. Clean uninstall
+    let m_un = write_manifest(
+        &stage,
+        "uninstall.json",
+        &PrivilegedPlan::UninstallSystem {
+            install_dir: Some(install_dir.clone()),
+            bin_target: Some(bin_target.clone()),
+            desktop_target: Some(desktop_target.clone()),
+            icons: vec![icon_target.clone()],
+        },
+    );
+    ok(execute_manifest_with_roots(&m_un, &roots));
+    assert!(!install_dir.exists());
+    assert!(!bin_target.exists());
+    assert!(!desktop_target.exists());
+    assert!(!icon_target.exists());
+}
+
+#[test]
+fn p1_2_helper_rejects_malicious_manifests_and_enforces_ownership() {
+    let tmp = ok(TempDir::new());
+    let my_uid = ok(fs::metadata(tmp.path())).uid();
+    let roots = test_privilege_roots(tmp.path(), Some(my_uid));
+    let wrong_uid_roots = test_privilege_roots(tmp.path(), Some(my_uid.wrapping_add(1)));
+    let stage = tmp.path().join("stage");
+    let payload = stage.join("payload");
+    write(&payload.join("AppRun"), "#!/bin/sh\n");
+    let wrapper = stage.join("wrapper.sh");
+    write(&wrapper, "#!/bin/sh\n# Managed by AppImage Manager\n");
+    let desktop = stage.join("entry.desktop");
+    write(
+        &desktop,
+        "[Desktop Entry]\nX-AppImageManager-Managed=true\n",
+    );
+    let icon = stage.join("icon.png");
+    write(&icon, "png");
+
+    // 1. Wrong PKEXEC_UID rejected.
+    let valid_plan = PrivilegedPlan::InstallSystem {
+        staging_dir: payload.clone(),
+        install_dir: roots.system_apps_dir.join("demo"),
+        wrapper_source: wrapper.clone(),
+        bin_target: roots.system_bin_dir.join("demo"),
+        desktop_source: desktop.clone(),
+        desktop_target: roots
+            .system_desktop_dir
+            .join("appimagemanager-demo.desktop"),
+        icons: vec![(
+            icon.clone(),
+            roots
+                .system_hicolor_dir
+                .join("128x128/apps/appimagemanager-demo.png"),
+        )],
+    };
+    let valid_manifest = write_manifest(&stage, "valid.json", &valid_plan);
+    assert!(matches!(
+        execute_manifest_with_roots(&valid_manifest, &wrong_uid_roots),
+        Err(AimError::PrivilegeValidation(_))
+    ));
+
+    // 2. Symlink source rejected (O_NOFOLLOW).
+    let link_icon = stage.join("link_icon.png");
+    ok(symlink(&icon, &link_icon));
+    let link_plan = PrivilegedPlan::InstallSystem {
+        staging_dir: payload.clone(),
+        install_dir: roots.system_apps_dir.join("demo"),
+        wrapper_source: wrapper.clone(),
+        bin_target: roots.system_bin_dir.join("demo"),
+        desktop_source: desktop.clone(),
+        desktop_target: roots
+            .system_desktop_dir
+            .join("appimagemanager-demo.desktop"),
+        icons: vec![(
+            link_icon,
+            roots
+                .system_hicolor_dir
+                .join("128x128/apps/appimagemanager-demo.png"),
+        )],
+    };
+    let link_manifest = write_manifest(&stage, "link_src.json", &link_plan);
+    assert!(matches!(
+        execute_manifest_with_roots(&link_manifest, &roots),
+        Err(AimError::PrivilegeValidation(_))
+    ));
+
+    // 3. Symlink pivot inside hicolor rejected by canonical parent check.
+    let outside = tmp.path().join("outside");
+    ok(fs::create_dir_all(outside.join("apps")));
+    ok(fs::create_dir_all(&roots.system_hicolor_dir));
+    ok(symlink(&outside, roots.system_hicolor_dir.join("128x128")));
+    assert!(matches!(
+        execute_manifest_with_roots(&valid_manifest, &roots),
+        Err(AimError::PrivilegeValidation(_))
+    ));
+    ok(fs::remove_file(roots.system_hicolor_dir.join("128x128")));
+
+    // 4. Unmanaged v2 directory (no `.aim_managed`) cannot be overwritten or deleted.
+    let unmarked_v2 = roots.system_apps_dir.join("unmarked");
+    write(&unmarked_v2.join("keep.txt"), "precious");
+    let remove_unmarked = write_manifest(
+        &stage,
+        "rm_unmarked.json",
+        &PrivilegedPlan::RemoveOrphanFiles {
+            paths: vec![unmarked_v2.clone()],
+        },
+    );
+    assert!(matches!(
+        execute_manifest_with_roots(&remove_unmarked, &roots),
+        Err(AimError::PrivilegeValidation(_))
+    ));
+    assert!(unmarked_v2.join("keep.txt").is_file());
+
+    // 5. Unmanaged `.desktop` file (even with our prefix) cannot be deleted.
+    let spoofed_desk = roots
+        .system_desktop_dir
+        .join("appimagemanager-spoofed.desktop");
+    write(&spoofed_desk, "[Desktop Entry]\nName=Foreign\n");
+    let remove_spoofed = write_manifest(
+        &stage,
+        "rm_spoofed.json",
+        &PrivilegedPlan::RemoveOrphanFiles {
+            paths: vec![spoofed_desk.clone()],
+        },
+    );
+    assert!(matches!(
+        execute_manifest_with_roots(&remove_spoofed, &roots),
+        Err(AimError::PrivilegeValidation(_))
+    ));
+    assert!(spoofed_desk.is_file());
+
+    // 6. Legitimate v1 app dir (without `.aim_managed`) and v1 `appimagekit_*.desktop` with v1
+    //    marker CAN be removed via `RemoveOrphanFiles`.
+    let v1_dir = roots.system_apps_dir_v1.join("legacy");
+    write(&v1_dir.join("AppRun"), "old");
+    let v1_desk = roots
+        .system_desktop_dir_v1
+        .join("appimagekit_legacy.desktop");
+    write(
+        &v1_desk,
+        "[Desktop Entry]\nName=Legacy\n# Managed by AppImage Manager\n",
+    );
+    let remove_v1 = write_manifest(
+        &stage,
+        "rm_v1.json",
+        &PrivilegedPlan::RemoveOrphanFiles {
+            paths: vec![v1_dir.clone(), v1_desk.clone()],
+        },
+    );
+    ok(execute_manifest_with_roots(&remove_v1, &roots));
+    assert!(!v1_dir.exists());
+    assert!(!v1_desk.exists());
+}
+
+#[test]
+fn p2_4_squashfs_bomb_is_rejected_without_filling_disk() {
+    let env = Env::new();
+    // 100 MiB of zeros compresses to a few kilobytes in SquashFS (> 200x ratio, > 64 MiB).
+    let mut writer = FilesystemWriter::default();
+    let header = NodeHeader {
+        permissions: 0o644,
+        ..NodeHeader::default()
+    };
+    let zeros = vec![0u8; 100 * 1024 * 1024];
+    ok(writer.push_file(Cursor::new(zeros), "bomb.bin", header));
+    ok(writer.push_file(
+        Cursor::new(b"#!/bin/sh\n".to_vec()),
+        "AppRun",
+        NodeHeader {
+            permissions: 0o755,
+            ..NodeHeader::default()
+        },
+    ));
+    let mut sq = Cursor::new(Vec::new());
+    ok(writer.write(&mut sq));
+
+    let mut bytes = vec![0u8; 64];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes[4..7].copy_from_slice(&[2, 1, 1]);
+    bytes[8..11].copy_from_slice(b"AI\x02");
+    bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
+    bytes.extend(sq.into_inner());
+    let bomb_path = env.path("bomb.AppImage");
+    ok(fs::write(&bomb_path, &bytes));
+
+    let out_dir = env.path("bomb_out");
+    assert!(matches!(
+        extract_squashfs_to(&bomb_path, 64, &out_dir, |_| {}),
+        Err(AimError::InvalidAppImage { .. })
+    ));
+    assert!(!out_dir.join("bomb.bin").exists());
+}
+
+#[test]
+fn p2_4_desktop_dir_diricon_svg_svgz_and_oversized_metadata() {
+    let env = Env::new();
+
+    // 1. Directory named `aaa.desktop` must be ignored; real `.desktop` under
+    //    `usr/share/applications/` is chosen, and `.DirIcon -> usr/share/icons/icon.svgz` is detected.
+    let mut writer = FilesystemWriter::default();
+    let dir_h = NodeHeader {
+        permissions: 0o755,
+        ..NodeHeader::default()
+    };
+    let file_h = NodeHeader {
+        permissions: 0o644,
+        ..NodeHeader::default()
+    };
+    let link_h = NodeHeader {
+        permissions: 0o777,
+        ..NodeHeader::default()
+    };
+    ok(writer.push_dir("aaa.desktop", dir_h));
+    ok(writer.push_dir("usr", dir_h));
+    ok(writer.push_dir("usr/share", dir_h));
+    ok(writer.push_dir("usr/share/applications", dir_h));
+    ok(writer.push_dir("usr/share/icons", dir_h));
+    ok(writer.push_file(
+        Cursor::new(
+            b"[Desktop Entry]\nType=Application\nName=Real App\nX-AppImage-Version=3.0\nExec=real %U\n"
+                .to_vec(),
+        ),
+        "usr/share/applications/real.desktop",
+        file_h,
+    ));
+    // Minimal gzip header for `.svgz`
+    ok(writer.push_file(
+        Cursor::new(vec![0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]),
+        "usr/share/icons/vector.svgz",
+        file_h,
+    ));
+    ok(writer.push_symlink("usr/share/icons/vector.svgz", ".DirIcon", link_h));
+    let mut sq = Cursor::new(Vec::new());
+    ok(writer.write(&mut sq));
+
+    let mut bytes = vec![0u8; 64];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes[4..7].copy_from_slice(&[2, 1, 1]);
+    bytes[8..11].copy_from_slice(b"AI\x02");
+    bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
+    bytes.extend(sq.into_inner());
+    let path1 = env.path("dir_desktop_svgz.AppImage");
+    ok(fs::write(&path1, &bytes));
+
+    let meta1 = ok(inspect_appimage(&path1));
+    assert_eq!(meta1.name, "Real App");
+    assert_eq!(meta1.version.as_deref(), Some("3.0"));
+    assert!(meta1.icons.iter().any(|i| i.format == IconFormat::Svgz));
+
+    // 2. `.DirIcon -> usr/share/icons/long.svg` with > 600-byte XML comment before `<svg>`
+    let long_svg = format!(
+        "<?xml version=\"1.0\"?>\n<!-- {} -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        "a".repeat(700)
+    );
+    let path2 = Fixture::new("LongSvg", "1")
+        .dir("usr", 0o755)
+        .dir("usr/share", 0o755)
+        .dir("usr/share/icons", 0o755)
+        .file("usr/share/icons/long.svg", 0o644, &long_svg)
+        .link(".DirIcon", "usr/share/icons/long.svg")
+        .build(&env.path("long_svg.AppImage"));
+    let meta2 = ok(inspect_appimage(&path2));
+    assert!(meta2.icons.iter().any(|i| i.format == IconFormat::Svg));
+
+    // 3. Oversized (> 16 MiB) `.DirIcon` is skipped rather than silently truncated.
+    let mut huge_png = vec![0u8; 17 * 1024 * 1024];
+    huge_png[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    huge_png[12..16].copy_from_slice(b"IHDR");
+    huge_png[16..20].copy_from_slice(&64u32.to_be_bytes());
+    huge_png[20..24].copy_from_slice(&64u32.to_be_bytes());
+    let mut w3 = FilesystemWriter::default();
+    ok(w3.push_file(
+        Cursor::new(b"[Desktop Entry]\nType=Application\nName=HugeIcon\nExec=demo\n".to_vec()),
+        "demo.desktop",
+        file_h,
+    ));
+    ok(w3.push_file(Cursor::new(huge_png), ".DirIcon", file_h));
+    let mut sq3 = Cursor::new(Vec::new());
+    ok(w3.write(&mut sq3));
+    let mut bytes3 = vec![0u8; 64];
+    bytes3[..4].copy_from_slice(b"\x7fELF");
+    bytes3[4..7].copy_from_slice(&[2, 1, 1]);
+    bytes3[8..11].copy_from_slice(b"AI\x02");
+    bytes3[40..48].copy_from_slice(&64u64.to_le_bytes());
+    bytes3.extend(sq3.into_inner());
+    let path3 = env.path("huge_icon.AppImage");
+    ok(fs::write(&path3, &bytes3));
+    let meta3 = ok(inspect_appimage(&path3));
+    assert!(meta3.icons.is_empty(), "oversized icon must be skipped");
+}
+
+#[test]
+fn p2_4_resolve_extracted_entrypoint_handles_dir_apprun_absolute_exec_and_chmod() {
+    let env = Env::new();
+    // Build an archive whose `AppRun` is a directory (invalid), with `Exec=/usr/bin/mytool %U`
+    // and `usr/bin/mytool` having mode 0o644 (not executable).
+    let mut writer = FilesystemWriter::default();
+    let dir_h = NodeHeader {
+        permissions: 0o755,
+        ..NodeHeader::default()
+    };
+    let file_h = NodeHeader {
+        permissions: 0o644,
+        ..NodeHeader::default()
+    };
+    ok(writer.push_dir("AppRun", dir_h));
+    ok(writer.push_dir("usr", dir_h));
+    ok(writer.push_dir("usr/bin", dir_h));
+    ok(writer.push_file(
+        Cursor::new(b"#!/bin/sh\necho ok\n".to_vec()),
+        "usr/bin/mytool",
+        file_h,
+    ));
+    ok(writer.push_file(
+        Cursor::new(
+            b"[Desktop Entry]\nType=Application\nName=MyTool\nExec=/usr/bin/mytool %U\n".to_vec(),
+        ),
+        "mytool.desktop",
+        file_h,
+    ));
+    let mut sq = Cursor::new(Vec::new());
+    ok(writer.write(&mut sq));
+
+    let mut bytes = vec![0u8; 64];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes[4..7].copy_from_slice(&[2, 1, 1]);
+    bytes[8..11].copy_from_slice(b"AI\x02");
+    bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
+    bytes.extend(sq.into_inner());
+    let img = env.path("mytool.AppImage");
+    ok(fs::write(&img, &bytes));
+
+    let app = ok(env.install(&img, InstallMode::ExtractUser));
+    assert_eq!(app.executable_path, app.install_path.join("usr/bin/mytool"));
+    let mode = mode_of(&app.executable_path);
+    assert_eq!(mode & 0o100, 0o100, "owner execute bit must be set");
+    assert_eq!(
+        mode & 0o022,
+        0,
+        "group/other write bits must remain cleared"
+    );
+}
+
+#[test]
+fn p1_2_system_to_user_switch_rolls_back_db_and_files_when_system_removal_fails() {
+    let env = Env::new();
+    let v1_img = Fixture::new("Demo", "1").build(&env.path("demo1.AppImage"));
+    let v2_img = Fixture::new("Demo", "2").build(&env.path("demo2.AppImage"));
+    // Seed a database record representing a system-wide installation whose path fails
+    // privileged validation (exercises rollback after `db.upsert_app` without invoking `pkexec`).
+    let mut prev = ok(env.install(&v1_img, InstallMode::Library));
+    ok(fs::remove_file(&prev.install_path));
+    if let Some(bin) = &prev.bin_symlink {
+        let _ = fs::remove_file(bin);
+    }
+    if let Some(desk) = &prev.desktop_file {
+        let _ = fs::remove_file(desk);
+    }
+    prev.install_mode = InstallMode::ExtractSystem;
+    prev.install_path = PathBuf::from("/outside/invalid/demo");
+    prev.executable_path = PathBuf::from("/outside/invalid/demo/AppRun");
+    prev.bin_symlink = Some(PathBuf::from("/usr/local/bin/demo"));
+    prev.desktop_file = Some(PathBuf::from(
+        "/usr/local/share/applications/appimagemanager-demo.desktop",
+    ));
+    ok(env.db.upsert_app(&prev));
+
+    let res = env.install(&v2_img, InstallMode::Library);
+    assert!(matches!(res, Err(AimError::PrivilegeValidation(_))));
+
+    // Both the database record and user filesystem must be rolled back to the previous state.
+    let current = ok(env.db.get_by_slug("demo"));
+    assert_eq!(current, Some(prev));
+    assert_eq!(ok(fs::read_dir(&env.paths.library_dir)).count(), 0);
+    assert!(!env.paths.user_bin_dir.join("demo").exists());
+    assert!(
+        !env.paths
+            .user_desktop_dir
+            .join("appimagemanager-demo.desktop")
+            .exists()
+    );
+}
+
+#[test]
+fn p1_2_v1_symlink_desktop_prevalidation_fifo_orphans_and_abandoned_staging() {
+    let tmp = ok(TempDir::new());
+    let my_uid = ok(fs::metadata(tmp.path())).uid();
+    let roots = test_privilege_roots(tmp.path(), Some(my_uid));
+    let stage = tmp.path().join("stage");
+    ok(fs::create_dir_all(&stage));
+
+    // 1. Real v1 system layout: `/opt/appimage-manager-apps/legacy` + symlinked
+    //    `appimagekit_legacy.desktop` (target has NO v2 marker) + symlinked `/usr/local/bin/legacy`.
+    let v1_dir = roots.system_apps_dir_v1.join("legacy");
+    let v1_desk_target = v1_dir.join("legacy.desktop");
+    write(&v1_dir.join("AppRun"), "#!/bin/sh\necho v1\n");
+    write(
+        &v1_desk_target,
+        "[Desktop Entry]\nName=Legacy\nExec=legacy\n",
+    );
+    let v1_bin = roots.system_bin_dir.join("legacy");
+    let v1_desk = roots.system_desktop_dir.join("appimagekit_legacy.desktop");
+    ok(fs::create_dir_all(&roots.system_bin_dir));
+    ok(fs::create_dir_all(&roots.system_desktop_dir));
+    ok(symlink(v1_dir.join("AppRun"), &v1_bin));
+    ok(symlink(&v1_desk_target, &v1_desk));
+
+    let m_v1 = write_manifest(
+        &stage,
+        "uninstall_v1.json",
+        &PrivilegedPlan::UninstallSystem {
+            install_dir: Some(v1_dir.clone()),
+            bin_target: Some(v1_bin.clone()),
+            desktop_target: Some(v1_desk.clone()),
+            icons: vec![],
+        },
+    );
+    ok(execute_manifest_with_roots(&m_v1, &roots));
+    assert!(!v1_dir.exists());
+    assert!(v1_bin.symlink_metadata().is_err());
+    assert!(v1_desk.symlink_metadata().is_err());
+
+    // Dangling v1 symlink into `/opt/appimage-manager-apps` is also removable, while an
+    // `appimagekit_*.desktop` symlink pointing outside v1 apps dir is kept/skipped.
+    let dangling_v1 = roots.system_desktop_dir.join("appimagekit_gone.desktop");
+    let foreign_v1_link = roots.system_desktop_dir.join("appimagekit_evil.desktop");
+    ok(symlink(
+        roots.system_apps_dir_v1.join("gone/gone.desktop"),
+        &dangling_v1,
+    ));
+    ok(symlink("/etc/passwd", &foreign_v1_link));
+    let m_v1_links = write_manifest(
+        &stage,
+        "orphan_v1_links.json",
+        &PrivilegedPlan::RemoveOrphanFiles {
+            paths: vec![foreign_v1_link.clone(), dangling_v1.clone()],
+        },
+    );
+    assert!(matches!(
+        execute_manifest_with_roots(&m_v1_links, &roots),
+        Err(AimError::PrivilegeValidation(_))
+    ));
+    assert!(dangling_v1.symlink_metadata().is_err());
+    assert!(foreign_v1_link.symlink_metadata().is_ok());
+
+    // 2a. Hand-edited v2 `.desktop` (marker removed) is kept with warning; uninstall still succeeds.
+    let v2_dir = roots.system_apps_dir.join("edited");
+    write(&v2_dir.join("AppRun"), "#!/bin/sh\n");
+    write(&v2_dir.join(".aim_managed"), "Managed\n");
+    let v2_bin = roots.system_bin_dir.join("edited");
+    write(&v2_bin, "#!/bin/sh\n# Managed by AppImage Manager\n");
+    let v2_desk = roots
+        .system_desktop_dir
+        .join("appimagemanager-edited.desktop");
+    write(&v2_desk, "[Desktop Entry]\nName=Custom Hand Edited\n");
+    let m_edited = write_manifest(
+        &stage,
+        "uninstall_edited_desk.json",
+        &PrivilegedPlan::UninstallSystem {
+            install_dir: Some(v2_dir.clone()),
+            bin_target: Some(v2_bin.clone()),
+            desktop_target: Some(v2_desk.clone()),
+            icons: vec![],
+        },
+    );
+    ok(execute_manifest_with_roots(&m_edited, &roots));
+    assert!(!v2_dir.exists());
+    assert!(!v2_bin.exists());
+    assert!(v2_desk.is_file(), "hand-edited desktop entry must be kept");
+
+    // 2b. Validation happens BEFORE any deletion: unmarked v2 `install_dir` rejects without
+    //     deleting valid `bin_target`, `desktop_target`, or `icons`.
+    let unmarked = roots.system_apps_dir.join("nodelete");
+    write(&unmarked.join("keep"), "stay");
+    let valid_bin = roots.system_bin_dir.join("nodelete");
+    write(&valid_bin, "#!/bin/sh\n# Managed by AppImage Manager\n");
+    let valid_desk = roots
+        .system_desktop_dir
+        .join("appimagemanager-nodelete.desktop");
+    write(
+        &valid_desk,
+        "[Desktop Entry]\nX-AppImageManager-Managed=true\n",
+    );
+    let valid_icon = roots
+        .system_hicolor_dir
+        .join("128x128/apps/appimagemanager-nodelete.png");
+    write(&valid_icon, "png");
+    let m_precheck = write_manifest(
+        &stage,
+        "uninstall_precheck.json",
+        &PrivilegedPlan::UninstallSystem {
+            install_dir: Some(unmarked.clone()),
+            bin_target: Some(valid_bin.clone()),
+            desktop_target: Some(valid_desk.clone()),
+            icons: vec![valid_icon.clone()],
+        },
+    );
+    assert!(matches!(
+        execute_manifest_with_roots(&m_precheck, &roots),
+        Err(AimError::PrivilegeValidation(_))
+    ));
+    assert!(unmarked.join("keep").is_file());
+    assert!(valid_bin.is_file());
+    assert!(valid_desk.is_file());
+    assert!(valid_icon.is_file());
+
+    // 3. FIFO source in InstallSystem fails immediately without hanging.
+    let fifo = stage.join("wrapper.fifo");
+    if Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let payload = stage.join("fifo_payload");
+        write(&payload.join("AppRun"), "#!/bin/sh\n");
+        let desk_src = stage.join("fifo.desktop");
+        write(
+            &desk_src,
+            "[Desktop Entry]\nX-AppImageManager-Managed=true\n",
+        );
+        let m_fifo = write_manifest(
+            &stage,
+            "fifo_install.json",
+            &PrivilegedPlan::InstallSystem {
+                staging_dir: payload,
+                install_dir: roots.system_apps_dir.join("fifoapp"),
+                wrapper_source: fifo,
+                bin_target: roots.system_bin_dir.join("fifoapp"),
+                desktop_source: desk_src,
+                desktop_target: roots
+                    .system_desktop_dir
+                    .join("appimagemanager-fifoapp.desktop"),
+                icons: vec![],
+            },
+        );
+        let started = Instant::now();
+        assert!(matches!(
+            execute_manifest_with_roots(&m_fifo, &roots),
+            Err(AimError::PrivilegeValidation(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    // 4. Mixed orphan batch: unmarked `aaa` is skipped and reported while marked `zzz` is removed.
+    let orphan_aaa = roots.system_apps_dir.join("aaa");
+    let orphan_zzz = roots.system_apps_dir.join("zzz");
+    write(&orphan_aaa.join("keep"), "mine");
+    write(&orphan_zzz.join(".aim_managed"), "Managed\n");
+    let m_mixed = write_manifest(
+        &stage,
+        "orphan_mixed.json",
+        &PrivilegedPlan::RemoveOrphanFiles {
+            paths: vec![orphan_aaa.clone(), orphan_zzz.clone()],
+        },
+    );
+    let err = execute_manifest_with_roots(&m_mixed, &roots);
+    match err {
+        Err(AimError::PrivilegeValidation(msg)) => {
+            assert!(msg.contains("aaa"), "skipped path must be reported: {msg}");
+        }
+        other => panic!("expected PrivilegeValidation reporting skipped item, got {other:?}"),
+    }
+    assert!(orphan_aaa.join("keep").is_file());
+    assert!(
+        !orphan_zzz.exists(),
+        "valid orphan zzz must still be deleted"
+    );
+
+    // 5. Abandoned `.tmp*` staging left by a killed helper restores its backup and is cleaned up.
+    let killed_staging = roots.system_apps_dir.join(".tmpKilled01");
+    write(&killed_staging.join("previous/recovered/AppRun"), "old-ok");
+    write(&killed_staging.join("payload/AppRun"), "half");
+    let m_noop_un = write_manifest(
+        &stage,
+        "cleanup_staging.json",
+        &PrivilegedPlan::UninstallSystem {
+            install_dir: Some(roots.system_apps_dir.join("absent")),
+            bin_target: None,
+            desktop_target: None,
+            icons: vec![],
+        },
+    );
+    ok(execute_manifest_with_roots(&m_noop_un, &roots));
+    assert!(!killed_staging.exists());
+    assert_eq!(
+        read(&roots.system_apps_dir.join("recovered/AppRun")),
+        "old-ok"
+    );
+}
+
+#[test]
+fn p1_1_duplicate_archive_entries_are_rejected() {
+    use backhand::FilesystemCompressor;
+    use backhand::compression::{CompressionOptions, Compressor, Lz4};
+
+    let env = Env::new();
+    let mut writer = FilesystemWriter::default();
+    writer.set_compressor(ok(FilesystemCompressor::new(
+        Compressor::Lz4,
+        Some(CompressionOptions::Lz4(Lz4 {
+            version: 1,
+            flags: 0,
+        })),
+    )));
+    let header = NodeHeader {
+        permissions: 0o644,
+        ..NodeHeader::default()
+    };
+    // Distinct names with no 4-byte overlap stay literal in LZ4 so patching produces a
+    // parseable SquashFS with two identical directory entries.
+    ok(writer.push_file(Cursor::new(b"first".to_vec()), "firstentry", header));
+    ok(writer.push_file(Cursor::new(b"second".to_vec()), "seconditem", header));
+
+    let mut sq = Cursor::new(Vec::new());
+    ok(writer.write(&mut sq));
+    let mut sq_bytes = sq.into_inner();
+    let needle = b"seconditem";
+    let pos = sq_bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap_or_else(|| panic!("expected literal dir entry name 'seconditem'"));
+    sq_bytes[pos..pos + needle.len()].copy_from_slice(b"firstentry");
+
+    let mut bytes = vec![0u8; 64];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes[4..7].copy_from_slice(&[2, 1, 1]);
+    bytes[8..11].copy_from_slice(b"AI\x02");
+    bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
+    bytes.extend(sq_bytes);
+    let img = env.path("dup.AppImage");
+    ok(fs::write(&img, &bytes));
+
+    let out_dir = env.path("dup_out");
+    match extract_squashfs_to(&img, 64, &out_dir, |_| {}) {
+        Err(AimError::PathTraversal(msg)) => {
+            assert!(
+                msg.contains("duplicate archive entry"),
+                "expected duplicate entry error, got: {msg}"
+            );
+        }
+        other => panic!("expected PathTraversal for duplicate entry, got {other:?}"),
+    }
 }

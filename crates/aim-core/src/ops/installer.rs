@@ -20,6 +20,7 @@ use crate::ops::transaction::{InstallTransaction, remove_abandoned_staging, remo
 use crate::paths::{
     AppPaths, MANAGED_MARKER_FILE, SYSTEM_APPS_DIR, SYSTEM_BIN_DIR, SYSTEM_DESKTOP_DIR,
     SYSTEM_HICOLOR_DIR, normalize_path, sanitize_slug, validate_archive_relative_path,
+    write_managed_marker,
 };
 use crate::privilege::{PrivilegedPlan, run_privileged_plan};
 use crate::storage::{Database, OperationLock};
@@ -162,12 +163,6 @@ where
     };
     let record = ctx.into_record(mode, files);
 
-    // Before anything is committed: if the user dismisses the password prompt, the transaction
-    // rolls back and the system-wide installation stays fully functional.
-    if let Some(prev) = &existing {
-        remove_replaced_system_install(prev, &record, on_progress)?;
-    }
-
     report(
         on_progress,
         ProgressStage::Save,
@@ -175,6 +170,19 @@ where
         "Saving to database…",
     );
     db.upsert_app(&record)?;
+
+    // Remove the replaced system-wide installation only after the new record is persisted, so
+    // a database failure never destroys the previous working system installation. If PolicyKit
+    // is cancelled here, restore the old record and let `txn` roll back the new user files.
+    if let Some(prev) = &existing
+        && let Err(e) = remove_replaced_system_install(prev, &record, on_progress)
+    {
+        if let Err(restore_err) = db.upsert_app(prev) {
+            warn!("Could not restore previous database record after rollback: {restore_err}");
+        }
+        return Err(e);
+    }
+
     txn.commit();
     if let Some(prev) = &existing {
         cleanup_stale_upgrade_artifacts(paths, prev, &record);
@@ -338,14 +346,8 @@ impl InstallContext<'_> {
                 ..ev
             });
         })?;
-        let rel_exec = resolve_extracted_entrypoint(&payload, self.meta)?;
-        fs::write(
-            payload.join(MANAGED_MARKER_FILE),
-            format!(
-                "Managed by AppImage Manager v{}\n",
-                crate::model::APP_VERSION
-            ),
-        )?;
+        let rel_exec = resolve_extracted_entrypoint(&payload, self.meta, false)?;
+        write_managed_marker(&payload)?;
         txn.swap_payload(staging, &payload, &final_dir)?;
 
         let wrapper = build_wrapper_script(&self.meta.name, &final_dir, &rel_exec);
@@ -368,7 +370,7 @@ impl InstallContext<'_> {
                 ..ev
             });
         })?;
-        let rel_exec = resolve_extracted_entrypoint(&staging_dir, meta)?;
+        let rel_exec = resolve_extracted_entrypoint(&staging_dir, meta, true)?;
         let install_dir = Path::new(SYSTEM_APPS_DIR).join(&meta.slug);
 
         let wrapper_source = staging.path().join("wrapper.sh");
@@ -593,10 +595,16 @@ fn require_squashfs_offset(meta: &AppImageMetadata) -> Result<u64> {
     }
 }
 
-fn resolve_extracted_entrypoint(extracted_root: &Path, meta: &AppImageMetadata) -> Result<PathBuf> {
-    // `exists` follows links, so an AppRun whose target was skipped does not count.
-    if extracted_root.join("AppRun").exists() {
-        return Ok(PathBuf::from("AppRun"));
+fn resolve_extracted_entrypoint(
+    extracted_root: &Path,
+    meta: &AppImageMetadata,
+    shared: bool,
+) -> Result<PathBuf> {
+    // `is_file` follows symlinks to regular files and rejects directories or broken links.
+    if extracted_root.join("AppRun").is_file() {
+        let entry = PathBuf::from("AppRun");
+        ensure_entrypoint_executable(&extracted_root.join(&entry), shared)?;
+        return Ok(entry);
     }
 
     let program = meta
@@ -604,16 +612,27 @@ fn resolve_extracted_entrypoint(extracted_root: &Path, meta: &AppImageMetadata) 
         .as_deref()
         .map(|exec| parse_exec(exec).program)
         .filter(|program| !program.is_empty());
-    if let Some(program) = program
-        && let Ok(program) = validate_archive_relative_path(Path::new(&program))
-    {
-        for candidate in [
-            program.clone(),
-            Path::new("usr/bin").join(&program),
-            Path::new("bin").join(&program),
-        ] {
-            if extracted_root.join(&candidate).is_file() {
-                return Ok(candidate);
+    if let Some(program) = program {
+        let trimmed = program.trim_start_matches('/');
+        if let Ok(rel_prog) = validate_archive_relative_path(Path::new(trimmed))
+            && !rel_prog.as_os_str().is_empty()
+        {
+            let mut candidates = vec![
+                rel_prog.clone(),
+                Path::new("usr/bin").join(&rel_prog),
+                Path::new("bin").join(&rel_prog),
+            ];
+            if let Some(fname) = rel_prog.file_name() {
+                let fname_path = Path::new(fname);
+                candidates.push(Path::new("usr/bin").join(fname_path));
+                candidates.push(Path::new("bin").join(fname_path));
+            }
+            for candidate in candidates {
+                let full = extracted_root.join(&candidate);
+                if full.is_file() {
+                    ensure_entrypoint_executable(&full, shared)?;
+                    return Ok(candidate);
+                }
             }
         }
     }
@@ -622,6 +641,22 @@ fn resolve_extracted_entrypoint(extracted_root: &Path, meta: &AppImageMetadata) 
         path: meta.source_path.clone(),
         reason: "no AppRun or executable entrypoint found inside extracted AppImage".into(),
     })
+}
+
+/// Ensures the extracted entrypoint can be executed: `0o755` for system-wide (`shared`) installs
+/// where files are owned by root, or owner `+x` (`mode | 0o100`) for per-user installs.
+fn ensure_entrypoint_executable(path: &Path, shared: bool) -> Result<()> {
+    let meta = fs::metadata(path)?;
+    let mode = meta.permissions().mode();
+    let desired = if shared {
+        (mode & 0o755) | 0o755
+    } else {
+        mode | 0o100
+    };
+    if mode & 0o777 != desired & 0o777 {
+        fs::set_permissions(path, fs::Permissions::from_mode(desired))?;
+    }
+    Ok(())
 }
 
 fn copy_with_progress(src: &Path, dst: &Path, mut on_progress: impl FnMut(f64)) -> Result<()> {
@@ -864,5 +899,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn shared_entrypoint_gets_world_execute_while_user_keeps_owner_only() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let user_file = tmp.path().join("user_apprun");
+        let sys_file = tmp.path().join("sys_apprun");
+        for path in [&user_file, &sys_file] {
+            assert!(fs::write(path, "#!/bin/sh\n").is_ok());
+            assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o644)).is_ok());
+        }
+        assert!(ensure_entrypoint_executable(&user_file, false).is_ok());
+        assert!(ensure_entrypoint_executable(&sys_file, true).is_ok());
+        assert_eq!(
+            fs::metadata(&user_file)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok(),
+            Some(0o744)
+        );
+        assert_eq!(
+            fs::metadata(&sys_file)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok(),
+            Some(0o755)
+        );
     }
 }
