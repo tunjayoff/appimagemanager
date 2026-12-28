@@ -216,7 +216,10 @@ pub enum Change {
         heading: String,
         body: String,
     },
-    ConfirmClose(usize),
+    ConfirmClose {
+        jobs: usize,
+        edits: UnsavedEdits,
+    },
     ConfirmCleanup(Vec<LeftoverItem>),
     ConfirmRename {
         app: Uuid,
@@ -231,6 +234,16 @@ pub enum Change {
     Toast(Toast),
     Announce(String),
     CloseWindow,
+}
+
+/// What happens to launch settings that are not saved yet when the window closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsavedEdits {
+    None,
+    /// The window waits for them, and so for an operation that keeps them from being written.
+    SavedFirst,
+    /// The user does not want to wait any longer.
+    Lost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

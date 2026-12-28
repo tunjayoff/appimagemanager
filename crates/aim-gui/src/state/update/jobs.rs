@@ -37,13 +37,18 @@ impl Model {
     }
 
     /// Runs installations one at a time, so password prompts and disk writes never overlap.
-    fn start_next_job(&mut self, out: &mut Out) {
+    ///
+    /// Nothing new starts while the window is closing, as it would only be interrupted.
+    pub(super) fn start_next_job(&mut self, out: &mut Out) {
         let occupied = self
             .jobs
             .running
             .values()
             .any(|running| running.job.kind.is_exclusive());
-        if !occupied && let Some(job) = self.jobs.queue.pop_front() {
+        if !occupied
+            && !self.closing
+            && let Some(job) = self.jobs.queue.pop_front()
+        {
             self.start_job(job, out);
         }
     }

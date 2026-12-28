@@ -1,5 +1,6 @@
 //! Explains errors of the core in the user's language.
 
+use super::view_model::display_version;
 use aim_core::AimError;
 use aim_core::i18n::{Language, current_language, tf, tf_in};
 use std::fmt;
@@ -42,14 +43,12 @@ impl From<AimError> for ErrorText {
 
 // No wildcard arm: a new variant must get its own text.
 fn explain(error: &AimError, language: Language) -> ErrorText {
-    let complete = |key: &str, args: &[(&str, &str)]| ErrorText {
+    let text = |key: &str, args: &[(&str, &str)], detail: &str| ErrorText {
         message: tf_in(language, key, args),
-        detail: None,
+        detail: Some(detail.trim().to_owned()).filter(|detail| !detail.is_empty()),
     };
-    let detailed = |key: &str, detail: &dyn fmt::Display| ErrorText {
-        message: tf_in(language, key, &[]),
-        detail: Some(detail.to_string()).filter(|detail| !detail.trim().is_empty()),
-    };
+    let complete = |key: &str, args: &[(&str, &str)]| text(key, args, "");
+    let detailed = |key: &str, detail: &dyn fmt::Display| text(key, &[], &detail.to_string());
     match error {
         AimError::InvalidAppImage { reason, .. } => detailed("error_invalid_appimage", reason),
         AimError::UnsupportedFormat { format, details } => detailed(
@@ -75,22 +74,34 @@ fn explain(error: &AimError, language: Language) -> ErrorText {
         AimError::Network(reason) => detailed("error_network", reason),
         AimError::RateLimited {
             repo,
-            retry_after_secs,
-        } => match retry_after_secs {
-            Some(secs) => detailed(
-                "error_rate_limited",
-                &format_args!("{repo} (retry after {secs}s)"),
-            ),
-            None => detailed("error_rate_limited", repo),
-        },
-        AimError::ReleaseNotFound { repo, tag } => match tag {
-            Some(tag) => detailed("error_release_not_found", &format_args!("{repo} ({tag})")),
-            None => detailed("error_release_not_found", repo),
-        },
-        AimError::VersionComparisonFailed { current, release } => complete(
-            "error_version_comparison",
-            &[("current", current), ("release", release)],
+            retry_after_secs: None,
+        } => detailed("error_rate_limited", repo),
+        AimError::RateLimited {
+            repo,
+            retry_after_secs: Some(seconds),
+        } => {
+            // Rounded up, because trying a few seconds too early would fail again.
+            let minutes = seconds.div_ceil(60).max(1);
+            let key = if minutes == 1 {
+                "error_rate_limited_minutes_one"
+            } else {
+                "error_rate_limited_minutes_other"
+            };
+            text(key, &[("count", &minutes.to_string())], repo)
+        }
+        // GitHub answers the same for a repository that does not exist.
+        AimError::ReleaseNotFound { repo, tag } => text(
+            "error_release_not_found",
+            &[("repo", repo)],
+            tag.as_deref().unwrap_or_default(),
         ),
+        AimError::VersionComparisonFailed { current, release } => match display_version(current) {
+            Some(current) => complete(
+                "error_version_comparison",
+                &[("current", current), ("release", release)],
+            ),
+            None => complete("error_version_unknown", &[("release", release)]),
+        },
         AimError::IntegrityMismatch { expected, actual } => detailed(
             "error_integrity",
             &format_args!("SHA-256 {actual} ≠ {expected}"),
@@ -102,20 +113,19 @@ fn explain(error: &AimError, language: Language) -> ErrorText {
             status,
             detail,
         } => {
-            let technical = if detail.trim().is_empty() {
-                status.clone()
-            } else {
-                format!("{status}: {}", detail.trim())
-            };
-            ErrorText {
-                message: tf_in(language, "error_exited_immediately", &[("name", app_name)]),
-                detail: Some(technical).filter(|d| !d.trim().is_empty()),
-            }
+            let output = [status.trim(), detail.trim()];
+            let output = output.into_iter().filter(|part| !part.is_empty());
+            text(
+                "error_exited_immediately",
+                &[("name", app_name)],
+                &output.collect::<Vec<_>>().join(": "),
+            )
         }
-        AimError::FuseUnavailable { app_name, detail } => ErrorText {
-            message: tf_in(language, "error_fuse_unavailable", &[("name", app_name)]),
-            detail: Some(detail.trim().to_owned()).filter(|d| !d.is_empty()),
-        },
+        AimError::FuseUnavailable { app_name, detail } => {
+            let option = tf_in(language, "detail_extract_run", &[]);
+            let args = [("name", app_name.as_str()), ("option", &option)];
+            text("error_fuse_unavailable", &args, detail)
+        }
         AimError::CustomDirUnavailable { path, reason } => detailed(
             "error_custom_dir",
             &format_args!("{}: {reason}", path.display()),
@@ -169,16 +179,19 @@ mod tests {
             database_error(),
             AimError::DesktopEntry(reason()),
             AimError::Network(reason()),
-            AimError::RateLimited {
-                repo: "owner/repo".to_owned(),
-                retry_after_secs: Some(60),
-            },
+            rate_limited(None),
+            rate_limited(Some(60)),
+            rate_limited(Some(61)),
             AimError::ReleaseNotFound {
                 repo: "owner/repo".to_owned(),
                 tag: Some("continuous".to_owned()),
             },
             AimError::VersionComparisonFailed {
                 current: "unknown".to_owned(),
+                release: "continuous".to_owned(),
+            },
+            AimError::VersionComparisonFailed {
+                current: "nightly".to_owned(),
                 release: "continuous".to_owned(),
             },
             AimError::IntegrityMismatch {
@@ -213,6 +226,13 @@ mod tests {
             .map(|kind| AimError::Io(io::Error::new(kind, REASON))),
         );
         errors
+    }
+
+    fn rate_limited(retry_after_secs: Option<u64>) -> AimError {
+        AimError::RateLimited {
+            repo: "owner/repo".to_owned(),
+            retry_after_secs,
+        }
     }
 
     /// What opening a damaged database reports.
@@ -254,5 +274,71 @@ mod tests {
 
         let without = ErrorText::from(AimError::Network(" ".to_owned()));
         assert_eq!(without.to_string(), without.message);
+    }
+
+    #[test]
+    fn the_fuse_hint_names_the_switch_as_it_is_labelled() {
+        let error = AimError::FuseUnavailable {
+            app_name: "Demo".to_owned(),
+            detail: "dlopen(): error loading libfuse.so.2".to_owned(),
+        };
+        for (language, label) in [
+            (Language::En, "Run Without FUSE"),
+            (Language::Tr, "FUSE Kullanmadan Çalıştır"),
+        ] {
+            assert_eq!(tf_in(language, "detail_extract_run", &[]), label);
+            let text = explain(&error, language);
+            assert!(text.message.contains(&format!("“{label}”")));
+            assert!(text.message.contains("“Demo”"));
+            assert!(text.detail.is_some_and(|detail| detail.contains("libfuse")));
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_says_how_long_to_wait() {
+        for (seconds, minutes) in [(0, "1 "), (45, "1 "), (61, "2 "), (3600, "60 ")] {
+            for language in [Language::En, Language::Tr] {
+                let text = explain(&rate_limited(Some(seconds)), language);
+                assert!(
+                    text.message.contains(minutes),
+                    "{seconds}: {}",
+                    text.message
+                );
+                assert_eq!(text.detail.as_deref(), Some("owner/repo"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_version_is_not_shown_as_if_it_were_one() {
+        let explain_tr = |current: &str| {
+            let error = AimError::VersionComparisonFailed {
+                current: current.to_owned(),
+                release: "v2".to_owned(),
+            };
+            explain(&error, Language::Tr).message
+        };
+        assert!(!explain_tr("unknown").contains("unknown"));
+        assert!(explain_tr("nightly").contains("nightly"));
+    }
+
+    #[test]
+    fn an_app_that_closes_silently_still_has_its_status() {
+        let closed = |detail: &str| {
+            let error = AimError::ExitedImmediately {
+                app_name: "Demo".to_owned(),
+                status: "exit status: 1".to_owned(),
+                detail: detail.to_owned(),
+            };
+            explain(&error, Language::En).detail.unwrap_or_default()
+        };
+        assert_eq!(closed(" \n"), "exit status: 1");
+        assert_eq!(closed("no display\n"), "exit status: 1: no display");
+    }
+
+    #[test]
+    fn sandbox_keeps_its_name_in_turkish() {
+        let error = AimError::ToolUnavailable("bwrap".to_owned());
+        assert!(explain(&error, Language::Tr).message.contains("Sandbox"));
     }
 }
