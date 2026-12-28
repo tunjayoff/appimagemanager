@@ -703,9 +703,7 @@ mod tests {
         assert!(fs::write(&file, "x").is_ok());
         assert!(fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).is_ok());
         ensure_executable(&file);
-        let mode = fs::metadata(&file)
-            .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0);
+        let mode = fs::metadata(&file).map_or(0, |m| m.permissions().mode() & 0o777);
         assert_eq!(mode, 0o700);
     }
 

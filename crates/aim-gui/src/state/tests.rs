@@ -298,7 +298,7 @@ fn removing_an_app_elsewhere_closes_its_page() {
     let (changes, _) = load(&mut model, Vec::new());
     assert!(changes.contains(&Change::Route));
     assert_eq!(model.ui.detail, None);
-    assert!(model.drafts.is_empty());
+    assert!(model.drafts.is_empty(), "expected no drafts");
 }
 
 #[test]
@@ -739,7 +739,7 @@ fn remaining_files_can_be_skipped() {
     let alpha = record("Alpha", "1", InstallMode::Library);
     let done = JobOutcome::Installed(Ok(install_result(&alpha, "1")));
     let (_, effects) = model.update(Msg::JobDone(job, done));
-    assert!(started_jobs(&effects).is_empty());
+    assert!(started_jobs(&effects).is_empty(), "{effects:?}");
     assert!(model.jobs.is_idle());
 }
 
@@ -889,7 +889,7 @@ fn a_different_app_is_not_installed_as_an_upgrade() {
         .mismatched_target(item)
         .is_some()));
     let (_, effects) = model.update(Msg::InstallItem(id));
-    assert!(started_jobs(&effects).is_empty());
+    assert!(started_jobs(&effects).is_empty(), "{effects:?}");
 
     // Installing it on its own must not touch the app it was picked for.
     model.update(Msg::DropTarget(id));
@@ -980,7 +980,7 @@ fn update_all_runs_one_by_one_and_reports_once() {
     assert_eq!(model.jobs.busy(apps[2].id), None);
     // Pressing the button again must not queue anything twice.
     let (_, effects) = model.update(Msg::UpdateAll);
-    assert!(effects.is_empty());
+    assert!(effects.is_empty(), "{effects:?}");
 
     let failed = JobOutcome::Installed(Err(reason("no network")));
     let (changes, effects) = model.update(Msg::JobDone(first, failed));
@@ -1033,7 +1033,7 @@ fn manual_checks_report_and_silent_ones_do_not() {
     let mut model = model_with(vec![app.clone()]);
     model.update(Msg::CheckAllUpdates { silent: true });
     let (_, effects) = model.update(Msg::CheckAllUpdates { silent: false });
-    assert!(effects.is_empty());
+    assert!(effects.is_empty(), "{effects:?}");
     let result = Ok(UpdateStatus::UpToDate);
     let (changes, _) = model.update(Msg::UpdateChecked(UpdateStamp::of(&app), result));
     assert_eq!(toasts(&changes).len(), 1);
@@ -1078,7 +1078,7 @@ fn repair_uses_the_own_file_or_asks_for_one() {
     assert!(matches!(only_job(&effects).1, JobKind::Repair(_)));
     for app in [&extracted, &gone] {
         let (changes, effects) = model.update(Msg::Repair(app.id));
-        assert!(started_jobs(&effects).is_empty());
+        assert!(started_jobs(&effects).is_empty(), "{effects:?}");
         assert_eq!(changes, [Change::PickFiles(PickFiles::Upgrade(app.id))]);
     }
 }
@@ -1246,14 +1246,16 @@ fn only_the_latest_edit_is_saved_and_unchanged_profiles_are_not() {
     };
     let first = edit(&mut model, "-a");
     let second = edit(&mut model, "-ab");
-    assert!(model.update(Msg::FlushProfile(app.id, first)).1.is_empty());
+    let (_, stale) = model.update(Msg::FlushProfile(app.id, first));
+    assert!(stale.is_empty(), "{stale:?}");
     let (_, effects) = model.update(Msg::FlushProfile(app.id, second));
     let saved = saved_profile(&effects).map(|(_, profile, _)| profile.extra_args);
     assert_eq!(saved, Some(vec!["-ab".to_owned()]));
 
     // An edit made during the write is written right after it.
     let third = edit(&mut model, "-abc");
-    assert!(model.update(Msg::FlushProfile(app.id, third)).1.is_empty());
+    let (_, pending) = model.update(Msg::FlushProfile(app.id, third));
+    assert!(pending.is_empty(), "{pending:?}");
     let mut record = app.clone();
     record.launch_profile.extra_args = vec!["-ab".to_owned()];
     let (_, effects) = model.update(Msg::ProfileSaved {
@@ -1293,7 +1295,7 @@ fn leaving_the_page_saves_at_once_and_keeps_invalid_drafts() {
         rev,
         result: Ok(Box::new(saved)),
     });
-    assert!(model.drafts.is_empty());
+    assert!(model.drafts.is_empty(), "expected no drafts");
 
     model.update(Msg::OpenApp(app.id));
     let args = ProfileEdit::Args("'open".to_owned());
@@ -1542,7 +1544,8 @@ fn nothing_is_scanned_or_cleaned_while_an_installation_runs() {
     let fresh = leftover("/new", LeftoverKind::MarkedInstallDir, false);
     model.update(Msg::Scanned(*seq, Ok(vec![fresh])));
     assert_eq!(model.maintenance.items, [old]);
-    assert!(model.update(Msg::Rescan).1.is_empty());
+    let (_, effects) = model.update(Msg::Rescan);
+    assert!(effects.is_empty(), "{effects:?}");
     assert_eq!(model.update(Msg::RequestCleanup).0, []);
 
     let done = JobOutcome::Installed(Ok(install_result(&app, "9.0")));
@@ -1769,7 +1772,7 @@ fn edits_that_could_not_be_saved_are_kept() {
         rev,
         result: Ok(Box::new(saved)),
     });
-    assert!(model.drafts.is_empty());
+    assert!(model.drafts.is_empty(), "expected no drafts");
 }
 
 #[test]
@@ -1779,7 +1782,7 @@ fn a_failed_save_does_not_block_closing() {
     fail_to_save(&mut model, &app, "--mine");
     let (changes, effects) = model.update(Msg::CloseRequested);
     assert_eq!(changes, [Change::CloseWindow]);
-    assert!(effects.is_empty());
+    assert!(effects.is_empty(), "{effects:?}");
 }
 
 #[test]
@@ -1831,7 +1834,7 @@ fn a_waiting_update_can_be_taken_back() {
         panic!("a waiting job can always be cancelled");
     };
     let (changes, effects) = model.update(Msg::CancelJob(waiting));
-    assert!(effects.is_empty());
+    assert!(effects.is_empty(), "{effects:?}");
     assert!(changes.contains(&Change::DetailStatus));
     assert_eq!(toasts(&changes).len(), 1);
     assert_eq!(model.jobs.busy(apps[1].id), None);
@@ -1856,14 +1859,16 @@ fn only_the_download_of_a_running_update_can_be_stopped() {
     assert_eq!(model.jobs.cancellable(app.id), Some(id));
     progress(&mut model, ProgressStage::Copy);
     assert_eq!(model.jobs.cancellable(app.id), None);
-    assert!(model.update(Msg::CancelJob(id)).1.is_empty());
+    let (_, effects) = model.update(Msg::CancelJob(id));
+    assert!(effects.is_empty(), "{effects:?}");
 
     progress(&mut model, ProgressStage::Download);
     let (_, effects) = model.update(Msg::CancelJob(id));
     assert!(matches!(effects.as_slice(), [Effect::AbortDownload(job)] if *job == id));
     // It stays busy until the download has really ended, and cannot be stopped twice.
     assert!(model.jobs.busy(app.id).is_some());
-    assert!(model.update(Msg::CancelJob(id)).1.is_empty());
+    let (_, effects) = model.update(Msg::CancelJob(id));
+    assert!(effects.is_empty(), "{effects:?}");
     let (changes, _) = model.update(Msg::JobDone(id, JobOutcome::Cancelled));
     assert_eq!(toasts(&changes).len(), 1);
     assert!(model.jobs.is_idle());
@@ -1921,7 +1926,8 @@ fn a_renamed_update_is_installed_only_after_asking() {
     let (id, kind) = only_job(&effects);
     assert!(matches!(kind, JobKind::Renamed { file, .. } if file.ends_with("new.AppImage")));
     // An answer counts only once.
-    assert!(model.update(answer(true)).1.is_empty());
+    let (_, duplicate) = model.update(answer(true));
+    assert!(duplicate.is_empty(), "{duplicate:?}");
     let done = JobOutcome::Installed(Ok(install_result(&app, "9.0")));
     assert_eq!(toasts(&model.update(Msg::JobDone(id, done)).0).len(), 1);
 
@@ -2203,7 +2209,7 @@ fn a_failed_save_keeps_the_window_open_and_the_queue_going() {
     };
     // The next update would only be interrupted.
     let (_, effects) = model.update(Msg::JobDone(id, JobOutcome::Cancelled));
-    assert!(started_jobs(&effects).is_empty());
+    assert!(started_jobs(&effects).is_empty(), "{effects:?}");
 
     let (changes, effects) = model.update(Msg::ProfileSaved {
         app: app.id,
@@ -2229,7 +2235,7 @@ fn settings_of_an_app_that_is_being_removed_do_not_hold_up_closing() {
     assert_eq!(close_question(&mut model), Some((1, UnsavedEdits::None)));
     let (changes, effects) = model.update(Msg::CloseConfirmed);
     assert_eq!(changes, [Change::CloseWindow]);
-    assert!(effects.is_empty());
+    assert!(effects.is_empty(), "{effects:?}");
 }
 
 #[test]
@@ -2267,7 +2273,7 @@ fn a_reset_keeps_what_the_app_needs_to_start() {
         let (changes, _) = model.update(Msg::EditProfile(app.id, ProfileEdit::Reset));
         let values = model.drafts[&app.id].values.clone();
         assert_eq!(values.force_qt_xcb, recommended);
-        assert!(values.args.is_empty());
+        assert!(values.args.is_empty(), "{:?}", values.args);
 
         let undo = toasts(&changes).into_iter().find_map(|(_, action)| action);
         let Some(ToastAction::Undo(id, undo)) = undo else {

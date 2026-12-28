@@ -2416,9 +2416,18 @@ fn p2_3_scanner_v1_library_non_auto_v1_dirs_expanded_xdg_and_detailed_cleanup() 
     write(&cfg.join("standalone"), "regular file");
     write(&data.join("standalone/real_dir_file"), "dir");
 
-    assert!(find_user_data_leftovers(&env.paths, "Fish", "fish").is_empty());
-    assert!(find_user_data_leftovers(&env.paths, "Git", "git").is_empty());
-    assert!(find_user_data_leftovers(&env.paths, "Containers", "containers").is_empty());
+    assert!(
+        find_user_data_leftovers(&env.paths, "Fish", "fish").is_empty(),
+        "fish config directory must be protected"
+    );
+    assert!(
+        find_user_data_leftovers(&env.paths, "Git", "git").is_empty(),
+        "git config directory must be protected"
+    );
+    assert!(
+        find_user_data_leftovers(&env.paths, "Containers", "containers").is_empty(),
+        "containers data directory must be protected"
+    );
     let standalone_hits = find_user_data_leftovers(&env.paths, "Standalone", "standalone");
     assert_eq!(standalone_hits.len(), 1);
     assert_eq!(standalone_hits[0].path, data.join("standalone"));
@@ -2462,7 +2471,7 @@ fn p2_3_scanner_v1_library_non_auto_v1_dirs_expanded_xdg_and_detailed_cleanup() 
     let outcome = ok(remove_leftovers_detailed(&env.paths, &env.db, &batch));
     assert_eq!(outcome.removed, vec![real_orphan]);
     assert_eq!(outcome.skipped_in_use, vec![live.install_path]);
-    assert!(outcome.failed.is_empty());
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
 }
 
 #[test]
