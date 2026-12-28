@@ -4,8 +4,8 @@ use super::install::ItemId;
 use super::model::{Filter, Layout, RecentFile, RootPage, SidebarSection};
 use aim_core::model::{
     AppHealth, AppImageMetadata, AppRecord, DefaultInstallMode, InstallMode, LaunchProfile,
-    LeftoverItem, LibrarySortOrder, LibraryViewMode, ProgressEvent, Settings, ThemePreference,
-    UpdateCandidate, UpdateStatus,
+    LeftoverItem, LibrarySortOrder, LibraryViewMode, ProgressEvent, Settings, SystemDiagnostics,
+    ThemePreference, UpdateCandidate, UpdateStatus,
 };
 use aim_core::ops::{InstallOptions, InstallResult};
 use chrono::{DateTime, Utc};
@@ -43,6 +43,8 @@ pub enum Msg {
     AppsLoaded(u64, Result<Vec<(AppRecord, AppHealth)>, ErrorText>),
     DiskMeasured(Vec<(Uuid, u64)>),
     RecentFound(Vec<RecentFile>),
+    /// Which system tools are installed right now.
+    Diagnosed(Box<SystemDiagnostics>),
 
     // Navigation and library view
     ShowPage(RootPage),
@@ -104,6 +106,8 @@ pub enum Msg {
     // Jobs
     JobProgress(JobId, ProgressEvent),
     JobDone(JobId, JobOutcome),
+    /// Takes a waiting job out of the queue or stops a download.
+    CancelJob(JobId),
 
     // Updates
     CheckAllUpdates {
@@ -113,6 +117,11 @@ pub enum Msg {
     UpdateChecked(UpdateStamp, Result<UpdateStatus, ErrorText>),
     ApplyUpdate(Uuid),
     UpdateAll,
+    /// The user answered whether an app with a new name is still the same app.
+    RenameAnswered {
+        app: Uuid,
+        same_app: bool,
+    },
 
     // Launch profile
     EditProfile(Uuid, ProfileEdit),
@@ -178,6 +187,8 @@ pub enum Change {
     /// Visibility of the sidebar, or of the sections in it.
     Sidebar,
     Recent,
+    /// Availability of the system tools.
+    System,
     Route,
     /// Health, update state or job progress of the open app.
     DetailStatus,
@@ -207,6 +218,13 @@ pub enum Change {
     },
     ConfirmClose(usize),
     ConfirmCleanup(Vec<LeftoverItem>),
+    ConfirmRename {
+        app: Uuid,
+        name: String,
+        found: String,
+    },
+    /// A new file in the watched folder, for when nobody is looking at the window.
+    NotifyNewFile(PathBuf),
     OpenFolder(PathBuf),
     OpenUri(String),
     Copy(String),
@@ -262,9 +280,15 @@ pub enum ToastAction {
 pub enum Effect {
     LoadApps(u64),
     MeasureDisk(Vec<AppRecord>),
-    DiscoverRecent,
+    /// Looks into the usual folders and into this one.
+    DiscoverRecent(Option<PathBuf>),
+    Diagnose,
     Inspect(ItemId, PathBuf),
     Run(JobId, JobKind),
+    /// Stops the download of a job. Once the download is complete, this does nothing.
+    AbortDownload(JobId),
+    /// Deletes a download that was kept for [`JobKind::Renamed`].
+    DiscardDownload(PathBuf),
     Launch(Box<AppRecord>),
     CheckUpdates(Vec<AppRecord>),
     DebounceProfile(Uuid, u64),
@@ -288,6 +312,7 @@ pub enum Effect {
 /// An operation in the job queue.
 #[derive(Debug, Clone)]
 pub struct Job {
+    pub id: JobId,
     pub kind: JobKind,
     /// The app whose controls are locked while the job is pending.
     pub app_id: Option<Uuid>,
@@ -304,6 +329,11 @@ pub enum JobKind {
     Update {
         app: Box<AppRecord>,
         candidate: Box<UpdateCandidate>,
+    },
+    /// An update that was already downloaded and contains the app under a new name.
+    Renamed {
+        app: Box<AppRecord>,
+        file: PathBuf,
     },
     Repair(Box<AppRecord>),
     Uninstall {
@@ -325,8 +355,21 @@ impl JobKind {
 pub enum JobOutcome {
     /// Install, update or repair.
     Installed(Result<Box<InstallResult>, ErrorText>),
+    /// The downloaded update has another name. Its file was kept, so the user can decide.
+    Renamed(RenamedUpdate),
+    /// The download was stopped on request, before any file of the app was touched.
+    Cancelled,
     Uninstalled(Result<RemovalReport, ErrorText>),
     Cleaned(RemovalReport),
+}
+
+/// A downloaded update whose name does not match the installed app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamedUpdate {
+    pub file: PathBuf,
+    pub found: String,
+    /// Why the core refused it.
+    pub reason: ErrorText,
 }
 
 /// What is really gone from disk afterwards, whatever the operation claimed.

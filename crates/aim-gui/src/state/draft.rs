@@ -45,6 +45,8 @@ pub struct ProfileDraft {
     pub saved_rev: u64,
     /// Revision that is being written right now.
     pub saving: Option<u64>,
+    /// The last write failed. What the user typed exists only here, so it must be kept.
+    pub failed: bool,
     /// A flush was due while the draft could not be written.
     pub flush_pending: bool,
     next_row: EnvRowId,
@@ -76,6 +78,7 @@ impl ProfileDraft {
             rev: 0,
             saved_rev: 0,
             saving: None,
+            failed: false,
             flush_pending: false,
             next_row: 0,
         };
@@ -111,6 +114,12 @@ impl ProfileDraft {
     #[must_use]
     pub const fn is_dirty(&self) -> bool {
         self.rev > self.saved_rev
+    }
+
+    /// Whether dropping the draft would lose nothing.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        !self.is_dirty() && !self.failed && self.saving.is_none() && self.is_valid()
     }
 
     #[must_use]

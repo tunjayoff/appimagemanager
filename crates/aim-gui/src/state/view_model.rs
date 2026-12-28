@@ -1,12 +1,13 @@
 //! Pure functions that turn model state into what the widgets display.
 
 use super::draft::EnvIssue;
-use super::install::{ModeBlock, ModeChoice, UpgradeKind};
-use super::model::{AppEntry, Busy, Filter, JobProgress, Model, RecentFile};
+use super::install::{InstallBlock, ModeBlock, ModeChoice, QueueItem, UpgradeKind};
+use super::model::{AppEntry, Busy, Filter, JobProgress, Model, RecentFile, UpdateState};
 use aim_core::i18n::{Language, current_language, t, tf};
 use aim_core::integration::launcher::build_launch_plan;
 use aim_core::model::{
-    AppHealth, AppRecord, InstallMode, LeftoverItem, LeftoverKind, LibrarySortOrder, ProgressStage,
+    AppHealth, AppImageMetadata, AppRecord, InstallMode, LeftoverItem, LeftoverKind,
+    LibrarySortOrder, ProgressStage,
 };
 use aim_core::ops::parse_github_update_source;
 use chrono::{DateTime, Local, Utc};
@@ -25,7 +26,6 @@ pub struct AppVm {
     pub icon: IconSource,
     pub badge: Badge,
     pub busy: bool,
-    /// Broken apps whose program is gone cannot be launched.
     pub launchable: bool,
     has_update: bool,
     has_issue: bool,
@@ -73,10 +73,6 @@ impl AppVm {
     #[must_use]
     pub fn new(app: &AppEntry, busy: bool) -> Self {
         let record = &app.record;
-        let missing_program = match &app.health {
-            AppHealth::Ok => false,
-            AppHealth::MissingFiles { missing } => missing.contains(&record.executable_path),
-        };
         let badge = if !app.health.is_ok() {
             Badge::Issue
         } else if let Some(candidate) = app.candidate() {
@@ -99,7 +95,7 @@ impl AppVm {
             icon: IconSource::for_app(record),
             badge,
             busy,
-            launchable: !missing_program,
+            launchable: app.is_launchable(),
             has_update: app.candidate().is_some(),
             has_issue: !app.health.is_ok(),
             group: Filter::for_mode(&record.install_mode),
@@ -244,6 +240,47 @@ pub fn block_reason(block: ModeBlock) -> String {
         ModeBlock::Type1 => "mode_blocked_type1",
         ModeBlock::NoPkexec => "mode_blocked_pkexec",
     })
+}
+
+/// Why the install button is disabled.
+#[must_use]
+pub fn install_block_text(block: &InstallBlock, meta: &AppImageMetadata) -> String {
+    match block {
+        InstallBlock::Mismatch(expected) => tf(
+            "install_mismatch",
+            &[("expected", expected), ("found", &meta.name)],
+        ),
+        InstallBlock::Busy(name) => tf("install_blocked_busy", &[("name", name)]),
+    }
+}
+
+/// Warns that another file in the queue is installed instead of this one.
+#[must_use]
+pub fn superseded_text(newer: &QueueItem) -> String {
+    let version = newer.meta.as_ref().and_then(|meta| meta.version.as_deref());
+    match version {
+        Some(version) => tf("queue_superseded", &[("version", version)]),
+        None => t("queue_superseded_unknown"),
+    }
+}
+
+/// The status line of the update section: an update that is known, and why the last check failed.
+#[must_use]
+pub fn update_status(app: &AppEntry) -> String {
+    let status = match &app.update {
+        UpdateState::Unknown => t("update_not_checked"),
+        UpdateState::Checking => t("update_checking"),
+        UpdateState::NoSource => t("update_no_source"),
+        UpdateState::UpToDate => t("update_up_to_date"),
+        UpdateState::Available(candidate) => {
+            tf("update_ready", &[("version", &candidate.latest_version)])
+        }
+    };
+    match &app.check_error {
+        Some(e) if app.update == UpdateState::Unknown => e.message.clone(),
+        Some(e) => format!("{status}\n{}", e.message),
+        None => status,
+    }
 }
 
 /// Label of the primary button for each kind of installation.

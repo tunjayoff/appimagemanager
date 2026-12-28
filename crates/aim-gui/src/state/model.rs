@@ -1,7 +1,7 @@
 use super::draft::ProfileDraft;
 use super::error_text::ErrorText;
 use super::install::InstallSession;
-use super::msg::{DragInfo, Job, JobId};
+use super::msg::{DragInfo, Job, JobId, JobKind, RenamedUpdate};
 use super::view_model::unmanaged_recent;
 use aim_core::AppPaths;
 use aim_core::model::{
@@ -33,6 +33,10 @@ pub struct Model {
     pub jobs: Jobs,
     pub batch: Option<UpdateBatch>,
     pub check: Option<UpdateCheckRun>,
+    /// Downloaded updates that wait for [`super::msg::Msg::RenameAnswered`].
+    pub renamed: HashMap<Uuid, RenamedUpdate>,
+    /// Result of importing the data of v1, until the user has been told.
+    pub migration: Option<Result<usize, ErrorText>>,
     pub(super) load_seq: u64,
     pub(super) loaded_seq: u64,
     pub(super) scan_seq: u64,
@@ -61,6 +65,8 @@ impl Model {
             jobs: Jobs::default(),
             batch: None,
             check: None,
+            renamed: HashMap::new(),
+            migration: None,
             load_seq: 0,
             loaded_seq: 0,
             scan_seq: 0,
@@ -136,6 +142,8 @@ pub struct AppEntry {
     pub record: AppRecord,
     pub health: AppHealth,
     pub update: UpdateState,
+    /// Why the last update check failed. An update found earlier stays usable.
+    pub check_error: Option<ErrorText>,
     /// Measured in the background, because extracted apps consist of thousands of files.
     pub disk_usage: Option<u64>,
 }
@@ -147,6 +155,7 @@ impl AppEntry {
             record,
             health,
             update: UpdateState::Unknown,
+            check_error: None,
             disk_usage: None,
         }
     }
@@ -156,6 +165,15 @@ impl AppEntry {
         match &self.update {
             UpdateState::Available(candidate) => Some(candidate),
             _ => None,
+        }
+    }
+
+    /// Broken apps whose program is gone cannot be launched.
+    #[must_use]
+    pub fn is_launchable(&self) -> bool {
+        match &self.health {
+            AppHealth::Ok => true,
+            AppHealth::MissingFiles { missing } => !missing.contains(&self.record.executable_path),
         }
     }
 
@@ -180,7 +198,6 @@ pub enum UpdateState {
     NoSource,
     UpToDate,
     Available(Box<UpdateCandidate>),
-    Failed(ErrorText),
 }
 
 #[derive(Debug, Default)]
@@ -366,6 +383,19 @@ pub struct Jobs {
 pub struct RunningJob {
     pub job: Job,
     pub progress: Option<JobProgress>,
+    /// The user asked to stop it.
+    pub cancelling: bool,
+}
+
+impl RunningJob {
+    /// Only a download can be stopped; afterwards files of the app are being replaced.
+    #[must_use]
+    pub fn is_cancellable(&self) -> bool {
+        let downloading = self
+            .progress
+            .is_none_or(|progress| progress.stage == ProgressStage::Download);
+        matches!(self.job.kind, JobKind::Update { .. }) && downloading && !self.cancelling
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -392,6 +422,19 @@ impl Jobs {
         self.queue.len() + self.running.len()
     }
 
+    /// The job of `app`, if it can still be taken back.
+    #[must_use]
+    pub fn cancellable(&self, app: Uuid) -> Option<JobId> {
+        let is_for_app = |job: &&Job| job.app_id == Some(app);
+        self.running
+            .values()
+            .filter(|running| running.is_cancellable())
+            .map(|running| &running.job)
+            .find(is_for_app)
+            .or_else(|| self.queue.iter().find(is_for_app))
+            .map(|job| job.id)
+    }
+
     #[must_use]
     pub fn busy(&self, app: Uuid) -> Option<Busy> {
         self.running
@@ -414,6 +457,7 @@ pub struct UpdateBatch {
     pub updated: Vec<String>,
     /// App name and reason.
     pub failed: Vec<(String, ErrorText)>,
+    pub cancelled: usize,
 }
 
 #[derive(Debug, Default)]
