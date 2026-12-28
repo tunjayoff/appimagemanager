@@ -1031,7 +1031,13 @@ fn icons_of_migrated_v1_apps_are_found_and_removed() {
 fn only_abandoned_partial_downloads_are_deleted() {
     let env = Env::new();
     let downloads = env.paths.downloads_dir();
-    for (name, minutes) in [(".tmpDead01", 90), (".tmpLive01", 30), ("App.AppImage", 90)] {
+    for (name, minutes) in [
+        (".tmpDead01", 90),
+        (".tmpLive01", 30),
+        ("Old.AppImage", 90),
+        ("Fresh.AppImage", 30),
+        ("unrelated.txt", 90),
+    ] {
         write(&downloads.join(name), "x");
         let modified = std::time::SystemTime::now() - Duration::from_secs(minutes * 60);
         let file = ok(fs::File::options().write(true).open(downloads.join(name)));
@@ -1040,7 +1046,9 @@ fn only_abandoned_partial_downloads_are_deleted() {
     remove_stale_downloads(&env.paths);
     assert!(!downloads.join(".tmpDead01").exists());
     assert!(downloads.join(".tmpLive01").exists());
-    assert!(downloads.join("App.AppImage").exists());
+    assert!(!downloads.join("Old.AppImage").exists());
+    assert!(downloads.join("Fresh.AppImage").exists());
+    assert!(downloads.join("unrelated.txt").exists());
 }
 
 #[test]

@@ -73,12 +73,53 @@ fn explain(error: &AimError, language: Language) -> ErrorText {
         AimError::Io(e) => detailed(io_message_key(e.kind()), e),
         AimError::DesktopEntry(reason) => detailed("error_desktop_entry", reason),
         AimError::Network(reason) => detailed("error_network", reason),
+        AimError::RateLimited {
+            repo,
+            retry_after_secs,
+        } => match retry_after_secs {
+            Some(secs) => detailed(
+                "error_rate_limited",
+                &format_args!("{repo} (retry after {secs}s)"),
+            ),
+            None => detailed("error_rate_limited", repo),
+        },
+        AimError::ReleaseNotFound { repo, tag } => match tag {
+            Some(tag) => detailed("error_release_not_found", &format_args!("{repo} ({tag})")),
+            None => detailed("error_release_not_found", repo),
+        },
+        AimError::VersionComparisonFailed { current, release } => complete(
+            "error_version_comparison",
+            &[("current", current), ("release", release)],
+        ),
         AimError::IntegrityMismatch { expected, actual } => detailed(
             "error_integrity",
             &format_args!("SHA-256 {actual} ≠ {expected}"),
         ),
         AimError::Serialization(reason) => detailed("error_serialization", reason),
         AimError::ToolUnavailable(reason) => detailed("error_tool", reason),
+        AimError::ExitedImmediately {
+            app_name,
+            status,
+            detail,
+        } => {
+            let technical = if detail.trim().is_empty() {
+                status.clone()
+            } else {
+                format!("{status}: {}", detail.trim())
+            };
+            ErrorText {
+                message: tf_in(language, "error_exited_immediately", &[("name", app_name)]),
+                detail: Some(technical).filter(|d| !d.trim().is_empty()),
+            }
+        }
+        AimError::FuseUnavailable { app_name, detail } => ErrorText {
+            message: tf_in(language, "error_fuse_unavailable", &[("name", app_name)]),
+            detail: Some(detail.trim().to_owned()).filter(|d| !d.is_empty()),
+        },
+        AimError::CustomDirUnavailable { path, reason } => detailed(
+            "error_custom_dir",
+            &format_args!("{}: {reason}", path.display()),
+        ),
         // The variant says nothing by itself, so its reason is part of the message.
         AimError::Operation(reason) => complete("error_operation", &[("reason", reason.trim())]),
     }
@@ -128,12 +169,37 @@ mod tests {
             database_error(),
             AimError::DesktopEntry(reason()),
             AimError::Network(reason()),
+            AimError::RateLimited {
+                repo: "owner/repo".to_owned(),
+                retry_after_secs: Some(60),
+            },
+            AimError::ReleaseNotFound {
+                repo: "owner/repo".to_owned(),
+                tag: Some("continuous".to_owned()),
+            },
+            AimError::VersionComparisonFailed {
+                current: "unknown".to_owned(),
+                release: "continuous".to_owned(),
+            },
             AimError::IntegrityMismatch {
                 expected: "aa".to_owned(),
                 actual: "bb".to_owned(),
             },
             AimError::Serialization(reason()),
             AimError::ToolUnavailable(reason()),
+            AimError::ExitedImmediately {
+                app_name: "Demo".to_owned(),
+                status: "exit status: 1".to_owned(),
+                detail: reason(),
+            },
+            AimError::FuseUnavailable {
+                app_name: "Demo".to_owned(),
+                detail: reason(),
+            },
+            AimError::CustomDirUnavailable {
+                path: "/tmp/missing".into(),
+                reason: reason(),
+            },
             AimError::Operation(reason()),
         ];
         errors.extend(

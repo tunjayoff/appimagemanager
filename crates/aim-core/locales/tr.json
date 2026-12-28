@@ -357,8 +357,14 @@
   "error_io_read_only": "Bu konum salt okunur.",
   "error_desktop_entry": "Menü kısayolu oluşturulamadı veya değiştirilemedi.",
   "error_network": "Güncelleme sunucusuna ulaşılamadı veya sunucu kullanılabilir bir dosya sunmadı.",
+  "error_rate_limited": "GitHub istek sınırına ulaşıldı. Daha sonra tekrar deneyin.",
+  "error_release_not_found": "Bu GitHub deposunda eşleşen bir sürüm bulunamadı.",
+  "error_version_comparison": "Kurulu sürüm ({current}) ile “{release}” sürümü karşılaştırılamadı.",
   "error_integrity": "İndirilen dosya bozuk: sağlama toplamı yayımlanan değerle uyuşmuyor.",
   "error_serialization": "Kayıtlı veriler işlenemedi.",
   "error_tool": "Gerekli bir program eksik. Sandbox için “bubblewrap”, tüm kullanıcılar için kurulum için PolicyKit gerekir.",
+  "error_exited_immediately": "“{name}” başlatıldıktan hemen sonra kapandı.",
+  "error_fuse_unavailable": "“{name}” çalışmak için FUSE gerektiriyor. Başlatma ayarlarından “FUSE Kullanmadan Çalıştır” seçeneğini açın veya fuse2 paketini kurun.",
+  "error_custom_dir": "Seçilen kurulum klasörü kullanılamadı.",
   "error_operation": "İşlem tamamlanamadı: {reason}"
 }
