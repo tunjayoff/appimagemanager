@@ -189,7 +189,7 @@ mod tests {
         let Err(error) = prepare(paths) else {
             panic!("a damaged database must not be accepted");
         };
-        assert!(!error.text.message.is_empty());
+        assert_ne!(error.text.message, "");
         assert!(error.text.detail.is_some());
         assert_eq!(error.data_dir, Some(data));
         // Default settings would keep those of v1 from being imported later.
