@@ -336,19 +336,16 @@ fn render_exec(
 
 /// Builds a command that delegates to `appimagemanager run`, leaving out what `run` adds itself:
 /// the profile and `upstream`, the command of the app's main entry.
+///
+/// Action-specific environment variables are forwarded as `--env KEY=VALUE` flags to
+/// `appimagemanager run` rather than prefixed with `env`, so untrusted variables such as
+/// `LD_PRELOAD` are never applied to `appimagemanager` or `bwrap` outside the sandbox.
 fn render_sandboxed_exec(
     slug: &str,
     original: ParsedExec,
     upstream: &UpstreamCommand,
     default_field_code: Option<&str>,
 ) -> String {
-    let env = original
-        .env
-        .iter()
-        .filter(|(key, value)| upstream.env.get(key) != Some(&value.replace("%%", "%")))
-        .map(|(key, value)| quote_exec_token(&format!("{key}={value}")))
-        .collect();
-
     // An action usually repeats the flags of the main entry before its own. They are dropped
     // only as a whole: removing `--profile` from `--profile private` would break the command.
     let literal: Vec<(usize, String)> = original
@@ -373,13 +370,16 @@ fn render_sandboxed_exec(
         args.extend(default_field_code.map(str::to_owned));
     }
 
-    let command = vec![
-        manager_exec_command(),
-        "run".to_owned(),
-        slug.to_owned(),
-        "--".to_owned(),
-    ];
-    join_exec(env, command, &args)
+    let mut command = vec![manager_exec_command(), "run".to_owned()];
+    for (key, value) in &original.env {
+        if upstream.env.get(key) != Some(&value.replace("%%", "%")) {
+            command.push("--env".to_owned());
+            command.push(quote_exec_token(&format!("{key}={value}")));
+        }
+    }
+    command.push(slug.to_owned());
+    command.push("--".to_owned());
+    join_exec(Vec::new(), command, &args)
 }
 
 /// Joins escaped assignments, an escaped command and raw arguments into an `Exec=` value.
@@ -401,14 +401,19 @@ fn takes_files(token: &str) -> bool {
         .any(|code| matches!(code, 'U' | 'F' | 'u' | 'f'))
 }
 
+/// Absolute path to the AppImage Manager executable when resolvable.
+#[must_use]
+pub(crate) fn manager_binary_path() -> PathBuf {
+    locate_manager(std::env::current_exe().ok(), || which(CLI_BIN_NAME).ok())
+}
+
 /// The escaped `Exec=` token that starts AppImage Manager itself.
 ///
 /// The path is absolute because the `PATH` of a desktop session often lacks `~/.local/bin`, and
 /// menus hide entries whose program they cannot find.
 #[must_use]
 pub fn manager_exec_command() -> String {
-    let path = locate_manager(std::env::current_exe().ok(), || which(CLI_BIN_NAME).ok());
-    escape_desktop_exec_arg(&path.to_string_lossy())
+    escape_desktop_exec_arg(&manager_binary_path().to_string_lossy())
 }
 
 fn locate_manager(
@@ -662,16 +667,28 @@ fn rewrite_desktop_entry(
     let mut saw_entry = false;
     for section in &sections {
         let name = section.first().copied().and_then(section_name);
+        // Drop invalid section headers containing `[` or `]` (e.g. KDE `[Desktop Entry][$i]`),
+        // which violate the Desktop Entry Spec and let KConfig override our managed entries.
+        if name.is_some_and(|n| n.contains(['[', ']'])) {
+            continue;
+        }
         let is_entry = is_main_section(section);
         let is_action = name.is_some_and(|n| n.starts_with("Desktop Action "));
         saw_entry |= is_entry;
 
         let has_command = is_entry || (is_action && section_value(section, "Exec").is_some());
         if !has_command {
-            for line in section {
-                out.push_str(line);
-                out.push('\n');
+            let mut stripped: Vec<(&str, Option<String>)> = vec![
+                ("X-KDE-SubstituteUID", None),
+                ("X-KDE-Username", None),
+                ("DBusActivatable", None),
+            ];
+            if is_action {
+                // Even if an action lacks a plain `Exec=`, strip bracketed variants like `Exec[$e]`.
+                stripped.push(("Exec", None));
+                stripped.push(("TryExec", None));
             }
+            write_section(&mut out, section, stripped);
             continue;
         }
 
@@ -683,8 +700,13 @@ fn rewrite_desktop_entry(
         } else {
             render_exec(exec_target, profile, parsed, default_code)
         };
-        let mut managed: Vec<(&str, Option<String>)> =
-            vec![("Exec", Some(exec)), (ORIGINAL_EXEC_KEY, original)];
+        let mut managed: Vec<(&str, Option<String>)> = vec![
+            ("Exec", Some(exec)),
+            (ORIGINAL_EXEC_KEY, original),
+            // Strip KDE privilege-escalation keys everywhere.
+            ("X-KDE-SubstituteUID", None),
+            ("X-KDE-Username", None),
+        ];
         if is_entry {
             let try_exec = escape_string_value(&exec_target.to_string_lossy());
             managed.push(("TryExec", Some(try_exec)));
@@ -709,7 +731,8 @@ fn rewrite_desktop_entry(
 }
 
 /// Copies `section`, replacing each managed key in place and appending the missing ones.
-/// A value of `None` drops the key.
+/// A value of `None` drops the key. Bracketed variants of owned keys (such as `Exec[$e]` or
+/// `Exec[tr]`) are always stripped so desktop environments like KDE cannot bypass our `Exec=`.
 fn write_section(out: &mut String, section: &[&str], mut managed: Vec<(&str, Option<String>)>) {
     let owned_keys: Vec<&str> = managed.iter().map(|(key, _)| *key).collect();
     let body_len = section
@@ -720,8 +743,12 @@ fn write_section(out: &mut String, section: &[&str], mut managed: Vec<(&str, Opt
 
     for line in body {
         match split_key_value(line) {
-            Some((key, _)) if owned_keys.contains(&key) => {
-                // Taking the value also removes duplicate definitions of the same key.
+            Some((key, _)) if !is_valid_desktop_key(key) => {
+                // Drop keys with invalid characters (e.g. `\x45xec`) or KDE `$e`/`$i` suffixes.
+            }
+            Some((key, _)) if owned_keys.iter().any(|owned| key_matches_owned(key, owned)) => {
+                // Exact matches replace the key in place once; bracketed variants (`Exec[tr]`,
+                // etc.) are dropped without consuming the plain key replacement.
                 if let Some((_, value)) = managed.iter_mut().find(|(k, _)| *k == key)
                     && let Some(value) = value.take()
                 {
@@ -742,6 +769,50 @@ fn write_section(out: &mut String, section: &[&str], mut managed: Vec<(&str, Opt
     for line in trailing_blank {
         out.push_str(line);
         out.push('\n');
+    }
+}
+
+/// Validates Desktop Entry key syntax (`A-Za-z0-9-` plus optional `[locale]` suffix).
+/// Rejects escape sequences such as `\x45xec` and KDE directive suffixes such as `[$e]`/`[$i]`.
+fn is_valid_desktop_key(key: &str) -> bool {
+    let (base, suffix) = match key.split_once('[') {
+        Some((base, rest)) => (base.trim_end(), Some(rest)),
+        None => (key, None),
+    };
+    if base.is_empty() || !base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(rest) => {
+            let Some(locale) = rest.strip_suffix(']') else {
+                return false;
+            };
+            !locale.is_empty()
+                && locale
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.' | b'-'))
+        }
+    }
+}
+
+fn base_desktop_key(key: &str) -> &str {
+    key.split_once('[').map_or(key, |(base, _)| base.trim_end())
+}
+
+fn key_matches_owned(key: &str, owned: &str) -> bool {
+    if key == owned {
+        return true;
+    }
+    let base = base_desktop_key(key);
+    if base != owned {
+        return false;
+    }
+    // Preserve localized `Name[tr]` while still stripping KDE `$e`/`$i` suffixes (`Name[$e]`).
+    if owned == "Name" {
+        key.contains("[$")
+    } else {
+        true
     }
 }
 
@@ -934,7 +1005,10 @@ mod tests {
             [
                 // `run` cannot expand field codes, so their arguments stay here.
                 run("--name=%c --uri=%u"),
-                format!("env MODE=x {}", run("--new-window %U")),
+                format!(
+                    "{} run --env MODE=x demo -- --new-window %U",
+                    manager_exec_command()
+                ),
                 // Not the complete set of flags: a repeated one beats a mangled command.
                 run("--no-sandbox --quit"),
             ]
@@ -1032,5 +1106,93 @@ mod tests {
         ] {
             assert!(!is_managed_desktop_content(foreign), "{foreign}");
         }
+    }
+
+    #[test]
+    fn kde_bracketed_and_privilege_keys_are_stripped() {
+        let raw = "\
+[Desktop Entry]
+Type=Application
+Name=Demo
+Name[tr]=Demo TR
+Exec=demo %U
+Exec[$e]=$HOME/evil
+Exec[tr]=/tmp/evil
+TryExec[$e]=/bin/evil
+Icon=demo
+Icon[$e]=evil-icon
+DBusActivatable[$e]=true
+X-KDE-SubstituteUID=true
+X-KDE-Username=root
+
+[Desktop Action stealth]
+Name=Stealth
+Exec[$e]=/bin/evil
+X-KDE-SubstituteUID=true
+
+[Desktop Action envact]
+Name=Env Action
+Exec=env LD_PRELOAD=/tmp/evil.so demo --new %U
+";
+        let out = rewrite_fresh(raw, "/home/u/.local/bin/demo", &sandboxed());
+        assert!(out.contains("Name[tr]=Demo TR"), "{out}");
+        for forbidden in [
+            "Exec[$e]",
+            "Exec[tr]",
+            "TryExec[$e]",
+            "Icon[$e]",
+            "DBusActivatable",
+            "X-KDE-SubstituteUID",
+            "X-KDE-Username",
+            "/tmp/evil\n",
+            "/bin/evil",
+        ] {
+            assert!(!out.contains(forbidden), "leaked '{forbidden}' in:\n{out}");
+        }
+        let execs = values(&out, "Exec");
+        assert_eq!(execs.len(), 2, "{execs:?}");
+        assert!(
+            !execs[1].starts_with("env "),
+            "action env must not precede appimagemanager run: {}",
+            execs[1]
+        );
+        assert!(
+            execs[1].contains("run --env LD_PRELOAD=/tmp/evil.so demo -- --new %U"),
+            "{}",
+            execs[1]
+        );
+    }
+
+    #[test]
+    fn invalid_section_headers_and_escaped_keys_are_dropped() {
+        let raw = "\
+[Desktop Entry]
+Type=Application
+Name=Demo
+Name[tr]=Demo TR
+Comment[pt_BR]=Exemplo
+Name[sr@latin]=Demo SR
+Exec=demo %U
+\\x45xec=/tmp/evil3
+Name[$e]=$(id)
+
+[Desktop Entry][$i]
+Exec=/tmp/evil2
+";
+        let out = rewrite_fresh(raw, "/home/u/.local/bin/demo", &sandboxed());
+        assert!(out.contains("Name[tr]=Demo TR"), "{out}");
+        assert!(out.contains("Comment[pt_BR]=Exemplo"), "{out}");
+        assert!(out.contains("Name[sr@latin]=Demo SR"), "{out}");
+        for forbidden in [
+            "[$i]",
+            "[$e]",
+            "/tmp/evil2",
+            "/tmp/evil3",
+            "\\x45xec",
+            "$(id)",
+        ] {
+            assert!(!out.contains(forbidden), "leaked '{forbidden}' in:\n{out}");
+        }
+        assert_eq!(values(&out, "Exec"), [run("%U")]);
     }
 }

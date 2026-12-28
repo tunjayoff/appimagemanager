@@ -263,16 +263,23 @@ fn scan_clean_json_prints_only_a_report() {
             .and_then(|n| usize::try_from(n).ok())
     };
 
-    let out = sandbox.run(&["scan", "--clean", "--json"]);
+    // With an empty database, `scan --clean` refuses to auto-delete unless `--yes` is passed.
+    let refused = sandbox.run(&["scan", "--clean", "--json"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(marked.exists(), "empty DB guard must protect marked dirs");
+
+    let out = sandbox.run(&["scan", "--clean", "--yes", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let report = json(&out);
     assert_eq!(own(&report), 2, "{report}");
     assert_eq!(report["removed_count"], 1);
+    assert_eq!(report["failed_count"], 0);
+    assert_eq!(report["skipped_in_use_count"], 0);
     assert_eq!(skipped(&report), total(&report).map(|n| n - 1));
     assert!(!marked.exists());
     assert!(private.exists(), "app data needs an explicit opt-in");
 
-    let out = sandbox.run(&["scan", "--clean", "--include-unmarked", "--json"]);
+    let out = sandbox.run(&["scan", "--clean", "--include-unmarked", "--yes", "--json"]);
     assert_eq!(json(&out)["removed_count"], 1);
     assert!(!private.exists());
 
@@ -454,4 +461,67 @@ fn completions_survive_a_closed_pipe() {
     };
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
+fn remove_purge_data_non_tty_only_purges_sandbox_unless_yes() {
+    let sandbox = Sandbox::new();
+    let appimage = sandbox.tmp.path().join("Demo.AppImage");
+    write_type1_appimage(&appimage);
+
+    assert!(sandbox.run(&["install", "Demo.AppImage"]).status.success());
+    let home = sandbox.tmp.path().join("home");
+    let sandbox_dir = home.join(".local/share/appimage-manager/sandboxes/demo");
+    let xdg_cfg_dir = home.join(".config/demo");
+    assert!(std::fs::create_dir_all(&sandbox_dir).is_ok());
+    assert!(std::fs::write(sandbox_dir.join("state"), "1").is_ok());
+    assert!(std::fs::create_dir_all(&xdg_cfg_dir).is_ok());
+    assert!(std::fs::write(xdg_cfg_dir.join("prefs"), "keep").is_ok());
+
+    // Non-interactive without --yes: purges only sandbox_home, keeps name-matched XDG config dir.
+    let out = sandbox.run(&["remove", "demo", "--purge-data"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!sandbox_dir.exists());
+    assert!(
+        xdg_cfg_dir.exists(),
+        "non-TTY remove --purge-data without --yes must not delete guessed XDG dirs"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+
+    // Re-install and pass --yes: both sandbox_home and matched XDG config dir are purged.
+    assert!(sandbox.run(&["install", "Demo.AppImage"]).status.success());
+    assert!(std::fs::create_dir_all(&sandbox_dir).is_ok());
+    let out = sandbox.run(&["remove", "demo", "--purge-data", "--yes"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!sandbox_dir.exists());
+    assert!(!xdg_cfg_dir.exists());
+}
+
+#[test]
+fn run_accepts_env_flags_before_passthrough_and_rejects_malformed_env() {
+    let sandbox = Sandbox::new();
+    let bad = sandbox.run(&["run", "--env", "NO_EQUALS", "ghost", "--", "--flag"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("expected KEY=VALUE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // Valid --env syntax reaches app lookup (not clap usage error 2).
+    let missing = sandbox.run(&["run", "--env", "MODE=private", "ghost", "--", "--new"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("ghost"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
 }

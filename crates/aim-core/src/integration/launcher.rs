@@ -76,30 +76,53 @@ pub fn build_launch_plan(
     paths: &AppPaths,
     passthrough_args: &[String],
 ) -> Result<LaunchPlan> {
-    plan_for_session(app, paths, passthrough_args, &HostSession::detect(paths))
+    build_launch_plan_with_env(app, paths, passthrough_args, &[])
+}
+
+/// Like [`build_launch_plan`], with additional per-invocation environment variables (e.g. from a
+/// `[Desktop Action ...]` entry forwarded via `appimagemanager run --env`).
+pub fn build_launch_plan_with_env(
+    app: &AppRecord,
+    paths: &AppPaths,
+    passthrough_args: &[String],
+    extra_env: &[(String, String)],
+) -> Result<LaunchPlan> {
+    plan_for_session(
+        app,
+        paths,
+        passthrough_args,
+        extra_env,
+        &HostSession::detect(paths),
+    )
 }
 
 fn plan_for_session(
     app: &AppRecord,
     paths: &AppPaths,
     passthrough_args: &[String],
+    extra_env: &[(String, String)],
     host: &HostSession,
 ) -> Result<LaunchPlan> {
     let profile = &app.launch_profile;
     let sandboxed = profile.sandbox.enabled;
     let extracted = app.install_mode.is_extracted();
 
-    // Inside the sandbox the app is started directly, so its `bin` entry need not be visible.
-    let bin_entry = app
-        .bin_symlink
-        .as_deref()
-        .filter(|p| !sandboxed && p.exists());
-    let program = bin_entry.unwrap_or(&app.executable_path);
+    // Always invoke the app's own executable directly rather than `~/.local/bin/<slug>`: the bin
+    // entry may be a sandbox wrapper calling `appimagemanager run` (which would recurse forever
+    // once sandbox is turned off) or a user-replaced script.
+    let program = &app.executable_path;
 
-    // The author's own variables come first, so that ours and the user's override them.
+    // The author's own variables come first, then action overrides, then ours and the user's.
     let mut env = app.exec_env.clone();
-    if extracted && bin_entry.is_none() {
-        // Normally exported by the wrapper script.
+    for (key, value) in extra_env {
+        if is_valid_env_key(key) {
+            env.insert(key.clone(), value.clone());
+        } else {
+            warn!("Ignoring invalid environment variable name: {key}");
+        }
+    }
+    if extracted {
+        // Exported directly here since we bypass the wrapper script in `bin`.
         let app_dir = app.install_path.to_string_lossy().into_owned();
         env.insert("APPDIR".to_owned(), app_dir);
         env.insert("DESKTOPINTEGRATION".to_owned(), "1".to_owned());
@@ -130,7 +153,7 @@ fn plan_for_session(
         .cloned();
     if !sandboxed {
         return Ok(LaunchPlan {
-            program: program.to_path_buf(),
+            program: program.clone(),
             args: app_args.collect(),
             env,
         });
@@ -142,13 +165,20 @@ fn plan_for_session(
         )
     })?;
     let mut args = sandbox_args(app, paths, profile, host);
+    // Pass every app/profile variable via `--setenv` so untrusted values (e.g. `LD_PRELOAD`)
+    // never apply to `bwrap` itself outside the sandbox.
+    for (key, value) in env {
+        args.push("--setenv".to_owned());
+        args.push(key);
+        args.push(value);
+    }
     args.push("--".to_owned());
     args.push(program.to_string_lossy().into_owned());
     args.extend(app_args);
     Ok(LaunchPlan {
         program: bwrap,
         args,
-        env,
+        env: BTreeMap::new(),
     })
 }
 
@@ -251,6 +281,17 @@ fn sandbox_args(
 ///
 /// Waits briefly to report immediate startup errors (such as a missing FUSE).
 pub fn launch_app(app: &AppRecord, paths: &AppPaths, passthrough_args: &[String]) -> Result<()> {
+    launch_app_with_env(app, paths, passthrough_args, &[])
+}
+
+/// Like [`launch_app`], forwarding additional per-invocation environment variables (such as from
+/// `appimagemanager run --env KEY=VALUE`) safely inside the sandbox when enabled.
+pub fn launch_app_with_env(
+    app: &AppRecord,
+    paths: &AppPaths,
+    passthrough_args: &[String],
+    extra_env: &[(String, String)],
+) -> Result<()> {
     if !app.executable_path.exists() {
         return Err(AimError::NotFound(format!(
             "executable not found at {}",
@@ -259,7 +300,7 @@ pub fn launch_app(app: &AppRecord, paths: &AppPaths, passthrough_args: &[String]
     }
     ensure_executable(&app.executable_path);
 
-    let plan = build_launch_plan(app, paths, passthrough_args)?;
+    let plan = build_launch_plan_with_env(app, paths, passthrough_args, extra_env)?;
     if app.launch_profile.sandbox.enabled && !app.launch_profile.sandbox.allow_home_ro {
         DirBuilder::new()
             .recursive(true)
@@ -321,7 +362,7 @@ fn ensure_executable(path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         let mode = meta.permissions().mode();
         if mode & 0o111 == 0 {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o755));
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o100));
         }
     }
 }
@@ -381,6 +422,7 @@ mod tests {
             custom_update_repo: None,
             exec_args: Vec::new(),
             exec_env: BTreeMap::new(),
+            recommended_qt_xcb: false,
             launch_profile: LaunchProfile::default(),
             installed_at: Utc::now(),
             updated_at: Utc::now(),
@@ -398,7 +440,7 @@ mod tests {
     }
 
     fn plan(app: &AppRecord, host: &HostSession) -> LaunchPlan {
-        match plan_for_session(app, &paths(), &["file name".to_owned()], host) {
+        match plan_for_session(app, &paths(), &["file name".to_owned()], &[], host) {
             Ok(plan) => plan,
             Err(e) => panic!("plan failed: {e}"),
         }
@@ -463,7 +505,17 @@ mod tests {
 
         app.launch_profile.sandbox.enabled = true;
         let sandboxed = plan(&app, &host);
-        assert_eq!(sandboxed.env.get("FOO").map(String::as_str), Some("bar"));
+        assert!(
+            sandboxed.env.is_empty(),
+            "bwrap process env must stay clean: {:?}",
+            sandboxed.env
+        );
+        assert!(has_run(&sandboxed.args, &["--setenv", "FOO", "bar"]));
+        assert!(has_run(&sandboxed.args, &["--setenv", "MODE", "b"]));
+        assert!(has_run(
+            &sandboxed.args,
+            &["--setenv", "QT_QPA_PLATFORM", "xcb"]
+        ));
         assert!(
             sandboxed.args.ends_with(
                 &[
@@ -484,7 +536,7 @@ mod tests {
         let mut app = app(InstallMode::Library, "/lib/x.AppImage", "/lib/x.AppImage");
         app.launch_profile.sandbox.enabled = true;
         assert!(matches!(
-            plan_for_session(&app, &paths(), &[], &HostSession::default()),
+            plan_for_session(&app, &paths(), &[], &[], &HostSession::default()),
             Err(AimError::ToolUnavailable(_))
         ));
 
@@ -495,13 +547,11 @@ mod tests {
         };
         let sandboxed = plan(&app, &host);
         assert_eq!(sandboxed.program, Path::new("/usr/bin/bwrap"));
-        assert_eq!(
-            sandboxed
-                .env
-                .get("APPIMAGE_EXTRACT_AND_RUN")
-                .map(String::as_str),
-            Some("1")
-        );
+        assert!(sandboxed.env.is_empty());
+        assert!(has_run(
+            &sandboxed.args,
+            &["--setenv", "APPIMAGE_EXTRACT_AND_RUN", "1"]
+        ));
         let home = "/home/u/.local/share/appimage-manager/sandboxes/demo";
         assert!(has_run(&sandboxed.args, &["--bind", home, "/home/u"]));
         assert!(has_run(&sandboxed.args, &["--ro-bind", "/sys", "/sys"]));
@@ -549,13 +599,81 @@ mod tests {
         let shared = tmp.path().to_string_lossy();
         assert!(has_run(&full.args, &["--bind", &shared, &shared]));
         assert!(!full.args.iter().any(|a| a == "/no/such"));
-        assert!(!full.env.contains_key("APPIMAGE_EXTRACT_AND_RUN"));
-        assert_eq!(
-            full.env.get("APPDIR").map(String::as_str),
-            Some("/apps/demo")
-        );
+        assert!(full.env.is_empty());
+        assert!(!has_run(
+            &full.args,
+            &["--setenv", "APPIMAGE_EXTRACT_AND_RUN", "1"]
+        ));
+        assert!(has_run(&full.args, &["--setenv", "APPDIR", "/apps/demo"]));
 
         app.launch_profile.sandbox.allow_audio = false;
         assert!(!bound(&plan(&app, &host), "--ro-bind", "pulse"));
+    }
+
+    #[test]
+    fn sandbox_passes_ld_preload_only_via_bwrap_setenv() {
+        let mut app = app(InstallMode::Library, "/lib/x.AppImage", "/lib/x.AppImage");
+        app.exec_env
+            .insert("LD_PRELOAD".into(), "/tmp/from-app.so".into());
+        app.launch_profile.sandbox.enabled = true;
+        let host = HostSession {
+            bwrap: Some("/usr/bin/bwrap".into()),
+            fuse_available: true,
+            ..HostSession::default()
+        };
+        let extra = vec![("ACTION_MODE".to_owned(), "private".to_owned())];
+        let plan = plan_for_session(&app, &paths(), &[], &extra, &host)
+            .unwrap_or_else(|e| panic!("plan: {e}"));
+        assert!(
+            plan.env.is_empty(),
+            "bwrap process environment must never receive untrusted variables: {:?}",
+            plan.env
+        );
+        assert!(has_run(
+            &plan.args,
+            &["--setenv", "LD_PRELOAD", "/tmp/from-app.so"]
+        ));
+        assert!(has_run(&plan.args, &["--setenv", "ACTION_MODE", "private"]));
+    }
+
+    #[test]
+    fn ensure_executable_sets_only_owner_execute_bit() {
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let file = tmp.path().join("private.AppImage");
+        assert!(fs::write(&file, "x").is_ok());
+        assert!(fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).is_ok());
+        ensure_executable(&file);
+        let mode = fs::metadata(&file)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn unsandboxed_plan_bypasses_stale_sandbox_bin_wrapper() {
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let stale_bin = tmp.path().join("demo");
+        assert!(
+            fs::write(
+                &stale_bin,
+                "#!/bin/sh\n# Managed by AppImage Manager\nexec appimagemanager run 'demo' -- \"$@\"\n"
+            )
+            .is_ok()
+        );
+        let mut app = app(InstallMode::ExtractUser, "/apps/demo", "/apps/demo/AppRun");
+        app.bin_symlink = Some(stale_bin);
+        app.launch_profile.sandbox.enabled = false;
+
+        let host = HostSession {
+            fuse_available: true,
+            ..HostSession::default()
+        };
+        let p = plan(&app, &host);
+        assert_eq!(p.program, Path::new("/apps/demo/AppRun"));
+        assert_eq!(p.env.get("APPDIR").map(String::as_str), Some("/apps/demo"));
+        assert_eq!(
+            p.env.get("DESKTOPINTEGRATION").map(String::as_str),
+            Some("1")
+        );
     }
 }

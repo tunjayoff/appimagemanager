@@ -6,12 +6,23 @@ use crate::model::{AppRecord, InstallMode};
 use crate::ops::installer::known_targets;
 use crate::ops::scanner::find_user_data_leftovers;
 use crate::ops::transaction::{remove_abandoned_staging, remove_any};
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, MANAGED_MARKER_FILE};
 use crate::privilege::{PrivilegedPlan, run_privileged_plan};
 use crate::storage::{Database, OperationLock};
 use std::fs;
 use std::path::PathBuf;
 use tracing::{info, warn};
+
+/// Which user-data directories to purge alongside uninstalling an application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeMode {
+    /// Keep all user config/cache/sandbox data.
+    None,
+    /// Remove only the app's private Bubblewrap sandbox home.
+    SandboxOnly,
+    /// Remove both the sandbox home and heuristically matched XDG config/cache/data directories.
+    AllUserData,
+}
 
 /// Result of an uninstall operation.
 #[derive(Debug, Clone)]
@@ -32,6 +43,21 @@ pub fn uninstall_app(
     app: &AppRecord,
     purge_user_data: bool,
 ) -> Result<UninstallResult> {
+    let purge = if purge_user_data {
+        PurgeMode::AllUserData
+    } else {
+        PurgeMode::None
+    };
+    uninstall_app_with_purge(paths, db, app, purge)
+}
+
+/// Like [`uninstall_app`], with fine-grained control over user-data purging.
+pub fn uninstall_app_with_purge(
+    paths: &AppPaths,
+    db: &Database,
+    app: &AppRecord,
+    purge: PurgeMode,
+) -> Result<UninstallResult> {
     let lock = OperationLock::acquire(paths)?;
     remove_abandoned_staging(paths, &lock);
     let app = &db
@@ -48,6 +74,42 @@ pub fn uninstall_app(
         };
         run_privileged_plan(&plan)?;
     } else {
+        // Remove the installation payload first so a refusal or permission error never leaves the
+        // app half-uninstalled with missing menu entries or launchers.
+        match app.install_mode {
+            InstallMode::RegisterInPlace | InstallMode::ExtractSystem => {
+                // Deliberately preserve original file for in-place registrations (system handled above).
+            }
+            InstallMode::Library => {
+                if app.install_path.symlink_metadata().is_ok() {
+                    fs::remove_file(&app.install_path)?;
+                }
+            }
+            InstallMode::ExtractUser | InstallMode::Custom { .. } => {
+                if let Ok(meta) = app.install_path.symlink_metadata() {
+                    if !meta.is_dir() {
+                        return Err(AimError::Operation(format!(
+                            "refusing to remove '{}': expected an extracted directory",
+                            app.install_path.display()
+                        )));
+                    }
+                    let marker = app.install_path.join(MANAGED_MARKER_FILE);
+                    let has_marker = marker.symlink_metadata().is_ok_and(|m| m.is_file());
+                    if !has_marker {
+                        warn!(
+                            "Refusing to remove '{}': missing '{MANAGED_MARKER_FILE}' ownership marker",
+                            app.install_path.display()
+                        );
+                        return Err(AimError::Operation(format!(
+                            "refusing to remove '{}': missing '{MANAGED_MARKER_FILE}' marker; remove or move the directory manually to uninstall this record",
+                            app.install_path.display()
+                        )));
+                    }
+                    fs::remove_dir_all(&app.install_path)?;
+                }
+            }
+        }
+
         if let Some(desktop) = &app.desktop_file
             && let Err(e) = remove_user_desktop_entry(desktop)
         {
@@ -67,34 +129,30 @@ pub fn uninstall_app(
                 warn!("Could not remove bin link {}: {e}", bin.display());
             }
         }
-
-        match app.install_mode {
-            InstallMode::RegisterInPlace | InstallMode::ExtractSystem => {
-                // Deliberately preserve original file for in-place registrations (system handled above).
-            }
-            InstallMode::Library => {
-                if app.install_path.is_file() {
-                    fs::remove_file(&app.install_path)?;
-                }
-            }
-            InstallMode::ExtractUser | InstallMode::Custom { .. } => {
-                if app.install_path.is_dir() {
-                    fs::remove_dir_all(&app.install_path)?;
-                }
-            }
-        }
     }
 
     db.delete_app(app.id)?;
     let _ = fs::remove_file(paths.launch_log(&app.slug));
 
     let mut removed_user_data = Vec::new();
-    if purge_user_data {
-        let leftovers = find_user_data_leftovers(paths, &app.name, &app.slug);
-        for item in leftovers {
-            match remove_any(&item.path) {
-                Ok(()) => removed_user_data.push(item.path),
-                Err(e) => warn!("Could not remove {}: {e}", item.path.display()),
+    match purge {
+        PurgeMode::None => {}
+        PurgeMode::SandboxOnly => {
+            let sandbox_home = paths.sandbox_home(&app.slug);
+            if sandbox_home.symlink_metadata().is_ok() {
+                match remove_any(&sandbox_home) {
+                    Ok(()) => removed_user_data.push(sandbox_home),
+                    Err(e) => warn!("Could not remove {}: {e}", sandbox_home.display()),
+                }
+            }
+        }
+        PurgeMode::AllUserData => {
+            let leftovers = find_user_data_leftovers(paths, &app.name, &app.slug);
+            for item in leftovers {
+                match remove_any(&item.path) {
+                    Ok(()) => removed_user_data.push(item.path),
+                    Err(e) => warn!("Could not remove {}: {e}", item.path.display()),
+                }
             }
         }
     }

@@ -1121,6 +1121,7 @@ mod tests {
             custom_update_repo: None,
             exec_args: Vec::new(),
             exec_env: std::collections::BTreeMap::new(),
+            recommended_qt_xcb: false,
             launch_profile: crate::model::LaunchProfile::default(),
             installed_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

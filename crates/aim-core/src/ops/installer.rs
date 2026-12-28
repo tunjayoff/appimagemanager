@@ -2,12 +2,13 @@ use crate::appimage::inspect::hash_slug;
 use crate::appimage::{extract_squashfs_to, inspect_appimage};
 use crate::error::{AimError, Result};
 use crate::integration::bin_entry::{
-    build_wrapper_script, ensure_bin_entry_available, is_managed_bin_entry, managed_roots,
-    system_managed_roots, write_bin_symlink, write_bin_wrapper,
+    build_sandbox_wrapper_script, build_wrapper_script, ensure_bin_entry_available,
+    is_managed_bin_entry, managed_roots, resolve_bin_command_name, system_managed_roots,
+    write_bin_symlink, write_bin_wrapper,
 };
 use crate::integration::desktop::{
     UpstreamCommand, desktop_filename_for_slug, parse_exec, remove_user_desktop_entry,
-    render_desktop_entry, write_user_desktop_entry,
+    render_desktop_entry, update_desktop_exec_in_place, write_user_desktop_entry,
 };
 use crate::integration::icons::{
     icon_name_for_slug, icon_relative_path, install_user_icons, remove_user_icons,
@@ -204,6 +205,89 @@ where
     })
 }
 
+/// Atomically updates an app's `LaunchProfile` and `custom_update_repo` under [`OperationLock`],
+/// synchronizing the user's `.desktop` entry and managed `bin` launcher and rolling them back on
+/// failure.
+///
+/// Only the `launch_profile_json` and `custom_update_repo` columns are modified in SQLite; install
+/// metadata and `updated_at` are preserved. If the user replaced `~/.local/bin/<slug>` with a
+/// foreign script, it is left untouched with a warning rather than blocking the profile save.
+pub fn save_launch_profile(
+    paths: &AppPaths,
+    db: &Database,
+    id: Uuid,
+    profile: LaunchProfile,
+    custom_update_repo: Option<String>,
+) -> Result<AppRecord> {
+    let _lock = OperationLock::acquire(paths)?;
+    let mut record = db
+        .get_by_id(id)?
+        .ok_or_else(|| AimError::NotFound(id.to_string()))?;
+
+    let mut txn = InstallTransaction::default();
+    if !record.install_mode.requires_root() {
+        let mut bin_is_managed = false;
+        if let Some(bin_entry) = &record.bin_symlink {
+            let roots = managed_roots(paths);
+            let targets = known_targets(&record);
+            if bin_entry.symlink_metadata().is_err()
+                || is_managed_bin_entry(bin_entry, &roots, &targets)
+            {
+                txn.protect(bin_entry)?;
+                sync_user_bin_entry(bin_entry, &record, &profile)?;
+                bin_is_managed = true;
+            } else {
+                warn!(
+                    "Keeping {}: it was not created by AppImage Manager; launcher script was not updated",
+                    bin_entry.display()
+                );
+            }
+        }
+        if let Some(desktop) = record.desktop_file.as_deref().filter(|p| p.is_file()) {
+            txn.protect(desktop)?;
+            let exec_target = if bin_is_managed {
+                record
+                    .bin_symlink
+                    .as_deref()
+                    .unwrap_or(&record.executable_path)
+            } else {
+                &record.executable_path
+            };
+            update_desktop_exec_in_place(desktop, &record.slug, exec_target, &profile)?;
+        }
+    }
+
+    let updated = db.update_launch_profile(id, &profile, custom_update_repo.as_deref())?;
+    if !updated {
+        return Err(AimError::NotFound(id.to_string()));
+    }
+
+    txn.commit();
+    record.launch_profile = profile;
+    record.custom_update_repo = custom_update_repo;
+    Ok(record)
+}
+
+fn sync_user_bin_entry(
+    bin_entry: &Path,
+    record: &AppRecord,
+    profile: &LaunchProfile,
+) -> Result<()> {
+    if profile.sandbox.enabled {
+        let script = build_sandbox_wrapper_script(&record.name, &record.slug);
+        write_bin_wrapper(bin_entry, &script)
+    } else if record.install_mode.is_extracted() {
+        if let Ok(rel_exec) = record.executable_path.strip_prefix(&record.install_path) {
+            let script = build_wrapper_script(&record.name, &record.install_path, rel_exec);
+            write_bin_wrapper(bin_entry, &script)
+        } else {
+            write_bin_symlink(bin_entry, &record.executable_path)
+        }
+    } else {
+        write_bin_symlink(bin_entry, &record.executable_path)
+    }
+}
+
 /// The profile of an app that no user has customized yet.
 fn default_profile(meta: &AppImageMetadata) -> LaunchProfile {
     LaunchProfile {
@@ -291,9 +375,9 @@ impl InstallContext<'_> {
             .paths
             .library_dir
             .join(format!("{}.AppImage", self.meta.slug));
-        self.ensure_user_bin_available(&[])?;
+        let bin_entry = self.resolve_user_bin_entry(&[])?;
         self.place_appimage(&dest, 0o755, txn, on_progress)?;
-        self.integrate(txn, dest.clone(), dest, None, on_progress)
+        self.integrate(txn, dest.clone(), dest, bin_entry, None, on_progress)
     }
 
     fn install_registered(
@@ -310,20 +394,20 @@ impl InstallContext<'_> {
             .map(|prev| normalize_path(&prev.install_path))
             .filter(|path| *path != source);
 
-        let file = if let Some(path) = registered {
-            self.ensure_user_bin_available(&[&path])?;
+        let (file, bin_entry) = if let Some(path) = registered {
+            let bin_entry = self.resolve_user_bin_entry(&[&path])?;
             let mode = fs::metadata(&path).map_or(0o755, |m| m.permissions().mode() & 0o777);
-            self.place_appimage(&path, mode | 0o755, txn, on_progress)?;
-            path
+            self.place_appimage(&path, mode | 0o100, txn, on_progress)?;
+            (path, bin_entry)
         } else {
-            self.ensure_user_bin_available(&[&source])?;
+            let bin_entry = self.resolve_user_bin_entry(&[&source])?;
             let mode = fs::metadata(&source)?.permissions().mode();
             if mode & 0o111 == 0 {
-                fs::set_permissions(&source, fs::Permissions::from_mode(mode | 0o755))?;
+                fs::set_permissions(&source, fs::Permissions::from_mode(mode | 0o100))?;
             }
-            source
+            (source, bin_entry)
         };
-        self.integrate(txn, file.clone(), file, None, on_progress)
+        self.integrate(txn, file.clone(), file, bin_entry, None, on_progress)
     }
 
     fn install_extracted(
@@ -335,7 +419,7 @@ impl InstallContext<'_> {
         let offset = require_squashfs_offset(self.meta)?;
         let final_dir = base_dir.join(&self.meta.slug);
         self.ensure_replaceable(&final_dir)?;
-        self.ensure_user_bin_available(&[])?;
+        let bin_entry = self.resolve_user_bin_entry(&[])?;
 
         fs::create_dir_all(base_dir)?;
         let staging = TempDir::new_in(base_dir)?;
@@ -352,15 +436,25 @@ impl InstallContext<'_> {
 
         let wrapper = build_wrapper_script(&self.meta.name, &final_dir, &rel_exec);
         let executable = final_dir.join(rel_exec);
-        self.integrate(txn, final_dir, executable, Some(&wrapper), on_progress)
+        self.integrate(
+            txn,
+            final_dir,
+            executable,
+            bin_entry,
+            Some(&wrapper),
+            on_progress,
+        )
     }
 
     fn install_system(&self, on_progress: Progress<'_>) -> Result<InstalledFiles> {
         let meta = self.meta;
         let offset = require_squashfs_offset(meta)?;
-        let bin_target = Path::new(SYSTEM_BIN_DIR).join(&meta.slug);
+        let sys_roots = system_managed_roots();
+        let bin_name =
+            resolve_bin_command_name(&meta.slug, Path::new(SYSTEM_BIN_DIR), &sys_roots, &[]);
+        let bin_target = Path::new(SYSTEM_BIN_DIR).join(&bin_name);
         // Checked again by the root helper; failing here avoids a pointless password prompt.
-        ensure_bin_entry_available(&bin_target, &system_managed_roots(), &[])?;
+        ensure_bin_entry_available(&bin_target, &sys_roots, &[])?;
 
         let staging = TempDir::new()?;
         let staging_dir = staging.path().join("payload");
@@ -449,6 +543,7 @@ impl InstallContext<'_> {
         txn: &mut InstallTransaction,
         install_path: PathBuf,
         executable_path: PathBuf,
+        bin_entry: PathBuf,
         wrapper: Option<&str>,
         on_progress: Progress<'_>,
     ) -> Result<InstalledFiles> {
@@ -460,11 +555,15 @@ impl InstallContext<'_> {
         );
         let (paths, slug) = (self.paths, &self.meta.slug);
 
-        let bin_entry = paths.user_bin_dir.join(slug);
         txn.protect(&bin_entry)?;
-        match wrapper {
-            Some(script) => write_bin_wrapper(&bin_entry, script)?,
-            None => write_bin_symlink(&bin_entry, &executable_path)?,
+        if self.launch_profile.sandbox.enabled {
+            let script = build_sandbox_wrapper_script(&self.meta.name, slug);
+            write_bin_wrapper(&bin_entry, &script)?;
+        } else {
+            match wrapper {
+                Some(script) => write_bin_wrapper(&bin_entry, script)?,
+                None => write_bin_symlink(&bin_entry, &executable_path)?,
+            }
         }
 
         for icon in &self.meta.icons {
@@ -505,15 +604,17 @@ impl InstallContext<'_> {
         render_desktop_entry(self.app_id, self.meta, exec_target, &icon, profile)
     }
 
-    /// Refuses to continue when `~/.local/bin/<slug>` is the user's own script.
-    fn ensure_user_bin_available(&self, extra_targets: &[&Path]) -> Result<()> {
+    /// Resolves the per-user launcher path (avoiding system command shadowing) and refuses to
+    /// overwrite a foreign script owned by the user.
+    fn resolve_user_bin_entry(&self, extra_targets: &[&Path]) -> Result<PathBuf> {
         let mut known = extra_targets.to_vec();
         known.extend(self.existing.iter().flat_map(|prev| known_targets(prev)));
-        ensure_bin_entry_available(
-            &self.paths.user_bin_dir.join(&self.meta.slug),
-            &managed_roots(self.paths),
-            &known,
-        )
+        let roots = managed_roots(self.paths);
+        let command_name =
+            resolve_bin_command_name(&self.meta.slug, &self.paths.user_bin_dir, &roots, &known);
+        let bin_entry = self.paths.user_bin_dir.join(command_name);
+        ensure_bin_entry_available(&bin_entry, &roots, &known)?;
+        Ok(bin_entry)
     }
 
     /// Refuses to replace a directory that this app does not own.
@@ -521,8 +622,11 @@ impl InstallContext<'_> {
         let previous = self.existing.map(|prev| normalize_path(&prev.install_path));
         let target = normalize_path(final_dir);
         if final_dir.symlink_metadata().is_ok() {
-            let owned =
-                final_dir.join(MANAGED_MARKER_FILE).exists() || previous.as_ref() == Some(&target);
+            let owned = final_dir
+                .join(MANAGED_MARKER_FILE)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+                || previous.as_ref() == Some(&target);
             return if owned {
                 Ok(())
             } else {
@@ -569,6 +673,7 @@ impl InstallContext<'_> {
             custom_update_repo: self.existing.and_then(|e| e.custom_update_repo.clone()),
             exec_args: upstream.args,
             exec_env: upstream.env,
+            recommended_qt_xcb: meta.qt5_needs_xcb_fallback,
             launch_profile: self.launch_profile,
             installed_at: self.installed_at,
             updated_at: Utc::now(),
@@ -857,6 +962,7 @@ mod tests {
             custom_update_repo: None,
             exec_args: Vec::new(),
             exec_env: BTreeMap::new(),
+            recommended_qt_xcb: false,
             launch_profile: LaunchProfile::default(),
             installed_at: Utc::now(),
             updated_at: Utc::now(),

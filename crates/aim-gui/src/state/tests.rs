@@ -68,6 +68,7 @@ fn record(name: &str, version: &str, mode: InstallMode) -> AppRecord {
         custom_update_repo: None,
         exec_args: Vec::new(),
         exec_env: std::collections::BTreeMap::new(),
+        recommended_qt_xcb: false,
         launch_profile: LaunchProfile::default(),
         installed_at: DateTime::UNIX_EPOCH,
         updated_at: DateTime::UNIX_EPOCH,
