@@ -1,5 +1,10 @@
 use crate::error::{AimError, Result};
 use directories::{BaseDirs, UserDirs};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 pub const SYSTEM_APPS_DIR: &str = "/opt/appimage-manager";
@@ -298,6 +303,138 @@ pub fn validate_symlink_within_root(
     Ok(())
 }
 
+/// Maximum symlink indirections followed while verifying symlinks inside an extraction root
+/// (matches Linux `SYMLOOP_MAX`).
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Resolves every symlink in `rel_symlinks` (relative to `canonical_root`) step-by-step and
+/// rejects any chain that escapes `canonical_root`, uses an absolute target, or loops.
+///
+/// Unlike a lexical depth check, this follows intermediate symlinks — and unlike plain
+/// `fs::canonicalize`, it also catches dangling symlinks pointing outside `canonical_root`.
+pub(crate) fn verify_symlinks_within_root(
+    canonical_root: &Path,
+    rel_symlinks: &[PathBuf],
+) -> Result<()> {
+    for rel in rel_symlinks {
+        let resolved = resolve_within_root(canonical_root, rel)?;
+        if resolved.exists() && !fs::canonicalize(&resolved)?.starts_with(canonical_root) {
+            return Err(AimError::PathTraversal(format!(
+                "symlink '{}' resolves outside '{}'",
+                rel.display(),
+                canonical_root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_within_root(canonical_root: &Path, rel: &Path) -> Result<PathBuf> {
+    let mut queue: VecDeque<OsString> = VecDeque::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => queue.push_back(part.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AimError::PathTraversal(rel.display().to_string()));
+            }
+        }
+    }
+
+    let mut current = canonical_root.to_path_buf();
+    let mut hops = 0usize;
+
+    while let Some(part) = queue.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if current == canonical_root {
+                return Err(AimError::PathTraversal(format!(
+                    "symlink '{}' escapes '{}'",
+                    rel.display(),
+                    canonical_root.display()
+                )));
+            }
+            current.pop();
+            continue;
+        }
+
+        let next = current.join(&part);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.is_symlink() => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(AimError::PathTraversal(format!(
+                        "symlink loop at '{}'",
+                        rel.display()
+                    )));
+                }
+                let target = fs::read_link(&next)?;
+                if target.is_absolute() {
+                    return Err(AimError::PathTraversal(format!(
+                        "absolute symlink target '{}' in '{}'",
+                        target.display(),
+                        rel.display()
+                    )));
+                }
+                let mut prepended = Vec::new();
+                for comp in target.components() {
+                    match comp {
+                        Component::Normal(p) => prepended.push(p.to_os_string()),
+                        Component::CurDir => {}
+                        Component::ParentDir => prepended.push(OsString::from("..")),
+                        Component::RootDir | Component::Prefix(_) => {
+                            return Err(AimError::PathTraversal(target.display().to_string()));
+                        }
+                    }
+                }
+                for item in prepended.into_iter().rev() {
+                    queue.push_front(item);
+                }
+            }
+            Ok(_) | Err(_) => {
+                current = next;
+            }
+        }
+    }
+
+    if !current.starts_with(canonical_root) {
+        return Err(AimError::PathTraversal(format!(
+            "symlink '{}' escapes '{}'",
+            rel.display(),
+            canonical_root.display()
+        )));
+    }
+    Ok(current)
+}
+
+/// Safely creates `.aim_managed` inside `install_dir` without following symlinks.
+///
+/// Any pre-existing entry at that path (including a symlink or directory) is removed first,
+/// then the file is created exclusively with `O_CREAT | O_EXCL` (`create_new`).
+pub(crate) fn write_managed_marker(install_dir: &Path) -> Result<()> {
+    let marker = install_dir.join(MANAGED_MARKER_FILE);
+    if let Ok(meta) = marker.symlink_metadata() {
+        if meta.is_dir() {
+            fs::remove_dir_all(&marker)?;
+        } else {
+            fs::remove_file(&marker)?;
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&marker)?;
+    writeln!(
+        file,
+        "Managed by AppImage Manager v{}",
+        crate::model::APP_VERSION
+    )?;
+    Ok(())
+}
+
 /// Checks if a file has an `.appimage` extension (case-insensitive).
 #[must_use]
 pub fn is_appimage_filename(path: &Path) -> bool {
@@ -404,5 +541,49 @@ mod tests {
             validate_symlink_within_root(root, Path::new(".DirIcon"), Path::new("/etc/passwd"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn write_managed_marker_replaces_symlink_without_touching_target() {
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let victim = tmp.path().join("victim");
+        let app_dir = tmp.path().join("app");
+        assert!(fs::write(&victim, "untouched").is_ok());
+        assert!(fs::create_dir(&app_dir).is_ok());
+        assert!(std::os::unix::fs::symlink(&victim, app_dir.join(MANAGED_MARKER_FILE)).is_ok());
+
+        assert!(write_managed_marker(&app_dir).is_ok());
+        assert_eq!(
+            fs::read_to_string(&victim).ok().as_deref(),
+            Some("untouched")
+        );
+        assert!(
+            app_dir
+                .join(MANAGED_MARKER_FILE)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        );
+    }
+
+    #[test]
+    fn verify_symlinks_catches_chained_dangling_and_loop_escapes() {
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let root = tmp.path().join("root");
+        assert!(fs::create_dir_all(root.join("a/b")).is_ok());
+        assert!(std::os::unix::fs::symlink("../..", root.join("a/b/r")).is_ok());
+        assert!(std::os::unix::fs::symlink("a/b/r/../..", root.join("esc")).is_ok());
+        assert!(
+            std::os::unix::fs::symlink("a/b/r/../../missing", root.join("dangling_esc")).is_ok()
+        );
+        assert!(std::os::unix::fs::symlink("loop_b", root.join("loop_a")).is_ok());
+        assert!(std::os::unix::fs::symlink("loop_a", root.join("loop_b")).is_ok());
+        assert!(std::os::unix::fs::symlink("a/b/missing_ok", root.join("dangling_ok")).is_ok());
+
+        let canon = fs::canonicalize(&root).unwrap_or_else(|e| panic!("canon: {e}"));
+        assert!(verify_symlinks_within_root(&canon, &[PathBuf::from("a/b/r")]).is_ok());
+        assert!(verify_symlinks_within_root(&canon, &[PathBuf::from("dangling_ok")]).is_ok());
+        assert!(verify_symlinks_within_root(&canon, &[PathBuf::from("esc")]).is_err());
+        assert!(verify_symlinks_within_root(&canon, &[PathBuf::from("dangling_esc")]).is_err());
+        assert!(verify_symlinks_within_root(&canon, &[PathBuf::from("loop_a")]).is_err());
     }
 }

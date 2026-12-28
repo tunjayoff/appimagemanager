@@ -1,6 +1,6 @@
 pub mod installer;
 pub mod scanner;
-mod transaction;
+pub(crate) mod transaction;
 pub mod uninstaller;
 pub mod updater;
 pub mod watcher;

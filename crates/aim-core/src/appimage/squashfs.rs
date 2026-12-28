@@ -1,14 +1,29 @@
 use crate::error::{AimError, Result};
 use crate::integration::desktop::parse_desktop_entry;
 use crate::model::{ExtractedIcon, IconFormat, ProgressEvent, ProgressStage};
-use crate::paths::{validate_archive_relative_path, validate_symlink_within_root};
+use crate::paths::{
+    MANAGED_MARKER_FILE, validate_archive_relative_path, validate_symlink_within_root,
+    verify_symlinks_within_root,
+};
 use backhand::{FilesystemReader, InnerNode, Node, SquashfsFileReader};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use tracing::warn;
+
+/// Maximum number of filesystem entries allowed when extracting a SquashFS AppImage.
+const MAX_EXTRACT_ENTRIES: usize = 200_000;
+/// Maximum total uncompressed bytes allowed when extracting a SquashFS AppImage (16 GiB).
+const MAX_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Maximum allowed expansion ratio (uncompressed / compressed SquashFS payload).
+const MAX_COMPRESSION_RATIO: u64 = 200;
+/// Uncompressed threshold (64 MiB) above which [`MAX_COMPRESSION_RATIO`] is enforced,
+/// so tiny legitimate archives containing compressible scripts are not falsely rejected.
+const MIN_RATIO_CHECK_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum size of a single embedded metadata or icon file read during inspection (16 MiB).
+const MAX_INSPECT_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Summary extracted from a Type 2 AppImage SquashFS without executing anything.
 #[derive(Debug)]
@@ -44,9 +59,13 @@ pub fn inspect_squashfs(
     // 1. Locate best .desktop file (prefer top-level `*.desktop`).
     let desktop_node = find_best_desktop_node(&nodes);
     let desktop_entry_content = match desktop_node {
-        Some(node) => read_node_bytes(&fs_reader, &nodes, &node_index, node, 0)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok()),
+        Some(node) => match read_node_bytes_with_name(&fs_reader, &nodes, &node_index, node, 0) {
+            Ok((bytes, _)) => String::from_utf8(bytes).ok(),
+            Err(e) => {
+                warn!("Skipping unreadable desktop entry in AppImage: {e}");
+                None
+            }
+        },
         None => None,
     };
 
@@ -84,6 +103,7 @@ where
     F: FnMut(ProgressEvent),
 {
     let file = File::open(appimage_path)?;
+    let archive_payload_len = file.metadata()?.len().saturating_sub(offset).max(1);
     let reader = BufReader::new(file);
     let fs_reader = FilesystemReader::from_reader_with_offset(reader, offset).map_err(|e| {
         AimError::InvalidAppImage {
@@ -92,12 +112,17 @@ where
         }
     })?;
 
+    let nodes: Vec<&Node<SquashfsFileReader>> = fs_reader.files().collect();
+    validate_extraction_budget(appimage_path, &nodes, archive_payload_len)?;
+
     fs::create_dir_all(dest_dir)?;
     let canonical_root = fs::canonicalize(dest_dir)?;
 
-    let nodes: Vec<&Node<SquashfsFileReader>> = fs_reader.files().collect();
     let total = nodes.len().max(1);
     let mut deferred_dir_perms: Vec<(PathBuf, u32)> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::with_capacity(nodes.len());
+    let mut created_symlinks: Vec<PathBuf> = Vec::new();
+    let mut extracted_bytes: u64 = 0;
 
     for (idx, node) in nodes.iter().enumerate() {
         let rel_raw = strip_leading_slash(&node.fullpath);
@@ -105,6 +130,19 @@ where
             continue;
         }
         let rel = validate_archive_relative_path(&rel_raw)?;
+        if rel == Path::new(MANAGED_MARKER_FILE) {
+            return Err(AimError::PathTraversal(format!(
+                "archive contains reserved marker '{}'",
+                rel.display()
+            )));
+        }
+        if !seen_paths.insert(rel.clone()) {
+            return Err(AimError::PathTraversal(format!(
+                "duplicate archive entry '{}'",
+                rel.display()
+            )));
+        }
+
         let target_path = dest_dir.join(&rel);
         // The owner keeps rwx on dirs and rw on files so we can manage and uninstall them.
         let mode = u32::from(node.header.permissions) & 0o755;
@@ -119,6 +157,12 @@ where
 
         match &node.inner {
             InnerNode::Dir(_) => {
+                if target_path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                    return Err(AimError::PathTraversal(format!(
+                        "directory entry collides with symlink '{}'",
+                        rel.display()
+                    )));
+                }
                 fs::create_dir_all(&target_path)?;
                 deferred_dir_perms.push((target_path, mode | 0o700));
             }
@@ -126,9 +170,24 @@ where
                 if target_path.is_symlink() {
                     fs::remove_file(&target_path)?;
                 }
-                let mut src = fs_reader.file(file_reader).reader();
+                let declared_len = u64::try_from(file_reader.file_len()).unwrap_or(u64::MAX);
+                let mut src = fs_reader
+                    .file(file_reader)
+                    .reader()
+                    .take(declared_len.saturating_add(1));
                 let mut dst = File::create(&target_path)?;
-                std::io::copy(&mut src, &mut dst)?;
+                let written = std::io::copy(&mut src, &mut dst)?;
+                if written > declared_len {
+                    return Err(AimError::InvalidAppImage {
+                        path: appimage_path.to_path_buf(),
+                        reason: format!(
+                            "archive file '{}' exceeded its declared size ({declared_len} bytes)",
+                            rel.display()
+                        ),
+                    });
+                }
+                extracted_bytes = extracted_bytes.saturating_add(written);
+                check_extracted_size(appimage_path, extracted_bytes, archive_payload_len)?;
                 fs::set_permissions(&target_path, fs::Permissions::from_mode(mode | 0o600))?;
             }
             InnerNode::Symlink(sym) => {
@@ -142,9 +201,13 @@ where
                 }
                 validate_symlink_within_root(dest_dir, &rel, &sym.link)?;
                 if target_path.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&target_path);
+                    return Err(AimError::PathTraversal(format!(
+                        "symlink entry collides with existing path '{}'",
+                        rel.display()
+                    )));
                 }
                 symlink(&sym.link, &target_path)?;
+                created_symlinks.push(rel);
             }
             InnerNode::CharacterDevice(_)
             | InnerNode::BlockDevice(_)
@@ -165,11 +228,66 @@ where
         }
     }
 
+    // Verify every created symlink after extraction to catch chained or dangling escapes.
+    verify_symlinks_within_root(&canonical_root, &created_symlinks)?;
+
     // Apply directory permissions bottom-up so read-only dirs don't block writing children.
     for (dir_path, perm) in deferred_dir_perms.into_iter().rev() {
-        let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(perm));
+        if dir_path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(perm));
+        }
     }
 
+    Ok(())
+}
+
+fn validate_extraction_budget(
+    appimage_path: &Path,
+    nodes: &[&Node<SquashfsFileReader>],
+    archive_payload_len: u64,
+) -> Result<()> {
+    if nodes.len() > MAX_EXTRACT_ENTRIES {
+        return Err(AimError::InvalidAppImage {
+            path: appimage_path.to_path_buf(),
+            reason: format!(
+                "archive contains {} entries, exceeding limit of {MAX_EXTRACT_ENTRIES}",
+                nodes.len()
+            ),
+        });
+    }
+    let mut declared_total: u64 = 0;
+    for node in nodes {
+        if let InnerNode::File(f) = &node.inner {
+            let len = u64::try_from(f.file_len()).unwrap_or(u64::MAX);
+            declared_total = declared_total.saturating_add(len);
+        }
+    }
+    check_extracted_size(appimage_path, declared_total, archive_payload_len)
+}
+
+fn check_extracted_size(
+    appimage_path: &Path,
+    extracted_bytes: u64,
+    archive_payload_len: u64,
+) -> Result<()> {
+    if extracted_bytes > MAX_EXTRACT_BYTES {
+        return Err(AimError::InvalidAppImage {
+            path: appimage_path.to_path_buf(),
+            reason: format!(
+                "uncompressed archive size ({extracted_bytes} bytes) exceeds limit of {MAX_EXTRACT_BYTES} bytes"
+            ),
+        });
+    }
+    if extracted_bytes > MIN_RATIO_CHECK_BYTES
+        && extracted_bytes > archive_payload_len.saturating_mul(MAX_COMPRESSION_RATIO)
+    {
+        return Err(AimError::InvalidAppImage {
+            path: appimage_path.to_path_buf(),
+            reason: format!(
+                "archive compression ratio exceeds {MAX_COMPRESSION_RATIO}x ({extracted_bytes} bytes from {archive_payload_len}-byte payload)"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -196,15 +314,14 @@ pub fn detect_icon_format_and_size(
         return Some((IconFormat::Svgz, None));
     }
 
-    // Plain XML/SVG check
-    let prefix_len = data.len().min(512);
-    if let Ok(text) = std::str::from_utf8(&data[..prefix_len]) {
-        let trimmed = text.trim_start();
-        if trimmed.contains("<svg")
-            || (trimmed.starts_with("<?xml") && name_hint.to_ascii_lowercase().ends_with(".svg"))
-        {
-            return Some((IconFormat::Svg, None));
-        }
+    // Plain XML/SVG check (scan up to 4 KiB to survive long XML license headers).
+    let prefix_len = data.len().min(4096);
+    let prefix = String::from_utf8_lossy(&data[..prefix_len]);
+    let trimmed = prefix.trim_start();
+    if trimmed.contains("<svg")
+        || (trimmed.starts_with("<?xml") && name_hint.to_ascii_lowercase().ends_with(".svg"))
+    {
+        return Some((IconFormat::Svg, None));
     }
 
     None
@@ -236,48 +353,42 @@ fn strip_leading_slash(p: &Path) -> PathBuf {
 fn find_best_desktop_node<'a>(
     nodes: &[&'a Node<SquashfsFileReader>],
 ) -> Option<&'a Node<SquashfsFileReader>> {
-    // Priority 1: Top-level `*.desktop`
-    let top_level = nodes.iter().copied().find(|n| {
-        let rel = strip_leading_slash(&n.fullpath);
-        rel.components().count() == 1
-            && rel
+    let is_desktop_file = |n: &Node<SquashfsFileReader>| {
+        matches!(n.inner, InnerNode::File(_) | InnerNode::Symlink(_))
+            && n.fullpath
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
-    });
+    };
+
+    // Priority 1: Top-level `*.desktop`
+    let top_level = nodes
+        .iter()
+        .copied()
+        .find(|n| is_desktop_file(n) && strip_leading_slash(&n.fullpath).components().count() == 1);
     if top_level.is_some() {
         return top_level;
     }
 
     // Priority 2: `usr/share/applications/*.desktop`
     let xdg_desktop = nodes.iter().copied().find(|n| {
-        let rel = strip_leading_slash(&n.fullpath);
-        rel.starts_with("usr/share/applications")
-            && rel
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
+        is_desktop_file(n) && strip_leading_slash(&n.fullpath).starts_with("usr/share/applications")
     });
     if xdg_desktop.is_some() {
         return xdg_desktop;
     }
 
     // Priority 3: Any `.desktop` file
-    nodes.iter().copied().find(|n| {
-        n.fullpath
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
-    })
+    nodes.iter().copied().find(|n| is_desktop_file(n))
 }
 
-fn read_node_bytes(
+fn read_node_bytes_with_name(
     fs_reader: &FilesystemReader<'_>,
     nodes: &[&Node<SquashfsFileReader>],
     node_index: &HashMap<PathBuf, usize>,
     node: &Node<SquashfsFileReader>,
     depth: u8,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, String)> {
     if depth > 8 {
         return Err(AimError::PathTraversal(
             "symlink loop detected in SquashFS".into(),
@@ -285,12 +396,31 @@ fn read_node_bytes(
     }
     match &node.inner {
         InnerNode::File(f) => {
-            // Cap single metadata/icon read at 16 MiB for safety.
-            const MAX_READ: usize = 16 * 1024 * 1024;
-            let mut buf = Vec::with_capacity(f.file_len().min(MAX_READ));
-            let mut r = fs_reader.file(f).reader().take(MAX_READ as u64);
+            if f.file_len() > MAX_INSPECT_FILE_BYTES {
+                return Err(AimError::Operation(format!(
+                    "embedded file '{}' exceeds {MAX_INSPECT_FILE_BYTES}-byte limit",
+                    node.fullpath.display()
+                )));
+            }
+            let mut buf = Vec::with_capacity(f.file_len());
+            let mut r = fs_reader
+                .file(f)
+                .reader()
+                .take((MAX_INSPECT_FILE_BYTES as u64) + 1);
             r.read_to_end(&mut buf)?;
-            Ok(buf)
+            if buf.len() > MAX_INSPECT_FILE_BYTES {
+                return Err(AimError::Operation(format!(
+                    "embedded file '{}' exceeds {MAX_INSPECT_FILE_BYTES}-byte limit",
+                    node.fullpath.display()
+                )));
+            }
+            let fname = node
+                .fullpath
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("icon")
+                .to_owned();
+            Ok((buf, fname))
         }
         InnerNode::Symlink(sym) => {
             let rel = strip_leading_slash(&node.fullpath);
@@ -301,7 +431,7 @@ fn read_node_bytes(
                     resolved.display()
                 ))
             })?;
-            read_node_bytes(fs_reader, nodes, node_index, nodes[*target_idx], depth + 1)
+            read_node_bytes_with_name(fs_reader, nodes, node_index, nodes[*target_idx], depth + 1)
         }
         _ => Err(AimError::Operation("expected file or symlink node".into())),
     }
@@ -345,24 +475,22 @@ fn collect_icons(
     let try_add = |collected: &mut Vec<ExtractedIcon>,
                    seen_sizes: &mut Vec<(IconFormat, Option<u32>)>,
                    node: &Node<SquashfsFileReader>| {
-        if let Ok(bytes) = read_node_bytes(fs_reader, nodes, node_index, node, 0) {
-            let fname = node
-                .fullpath
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("icon");
-            if let Some((fmt, size)) = detect_icon_format_and_size(&bytes, fname) {
-                let key = (fmt, size);
-                if !seen_sizes.contains(&key) {
-                    seen_sizes.push(key);
-                    collected.push(ExtractedIcon {
-                        data: bytes,
-                        format: fmt,
-                        size,
-                        original_name: fname.to_owned(),
-                    });
+        match read_node_bytes_with_name(fs_reader, nodes, node_index, node, 0) {
+            Ok((bytes, resolved_fname)) => {
+                if let Some((fmt, size)) = detect_icon_format_and_size(&bytes, &resolved_fname) {
+                    let key = (fmt, size);
+                    if !seen_sizes.contains(&key) {
+                        seen_sizes.push(key);
+                        collected.push(ExtractedIcon {
+                            data: bytes,
+                            format: fmt,
+                            size,
+                            original_name: resolved_fname,
+                        });
+                    }
                 }
             }
+            Err(e) => warn!("Skipping icon '{}': {e}", node.fullpath.display()),
         }
     };
 
