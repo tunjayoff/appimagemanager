@@ -94,8 +94,9 @@ inside the file.
 | `register` | Stays where it is; only the menu entry and command are created |
 
 In every mode the app gets a menu entry, its icons and a command: `~/.local/bin/<slug>`, or
-`/usr/local/bin/<slug>` for `system`. A command of the same name that belongs to another program is not
-overwritten. If an install fails halfway, the previous version is restored.
+`/usr/local/bin/<slug>` for `system`. Existing commands that belong to another program (including
+system commands on `PATH`) are not overwritten or shadowed. If an install fails halfway, the previous
+version is restored.
 
 ### Updates
 
@@ -139,7 +140,7 @@ Zsh does not search `~/.local`. After `make install-user`, add
 | `~/.local/share/appimage-manager/apps.db` | Installed apps and their launch settings (SQLite, WAL mode) |
 | `~/.local/share/appimage-manager/.aim.lock` | Lets only one process change apps at a time |
 | `~/.local/share/appimage-manager/sandboxes/<slug>/` | Home folder of a sandboxed app |
-| `~/.cache/appimage-manager/logs/<slug>.log` | Error output of an app's last start |
+| `~/.cache/appimage-manager/logs/<slug>.log` | Output (`stdout` and `stderr`) of an app's last start |
 | `~/.local/share/applications/appimagemanager-<slug>.desktop` | Menu entry |
 
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` are respected.

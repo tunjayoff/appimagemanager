@@ -59,7 +59,7 @@ impl HostSession {
         let env_path = |key: &str| std::env::var_os(key).map(PathBuf::from);
         Self {
             bwrap: which("bwrap").ok(),
-            fuse_available: which("fusermount").is_ok() || which("fusermount3").is_ok(),
+            fuse_available: crate::diagnostics::detect_fuse2(),
             runtime_dir: env_path("XDG_RUNTIME_DIR"),
             wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
             xauthority: Some(
@@ -308,14 +308,26 @@ pub fn launch_app_with_env(
             .create(paths.sandbox_home(&app.slug))?;
     }
 
-    // A pipe would break as soon as we stop reading it: the app's next write to stderr would
-    // raise SIGPIPE. A file stays writable for as long as the app runs.
+    // A pipe would break as soon as we stop reading it: the app's next write to stdout/stderr
+    // would raise SIGPIPE. A file stays writable for as long as the app runs.
     let log_path = paths.launch_log(&app.slug);
-    let stderr = match open_launch_log(&log_path) {
-        Ok(file) => Stdio::from(file),
+    let (stdout, stderr) = match open_launch_log(&log_path) {
+        Ok(stderr_file) => {
+            let stdout = match stderr_file.try_clone() {
+                Ok(stdout_file) => Stdio::from(stdout_file),
+                Err(e) => {
+                    warn!(
+                        "Could not clone launch log handle {}: {e}",
+                        log_path.display()
+                    );
+                    Stdio::null()
+                }
+            };
+            (stdout, Stdio::from(stderr_file))
+        }
         Err(e) => {
             warn!("Could not open launch log {}: {e}", log_path.display());
-            Stdio::null()
+            (Stdio::null(), Stdio::null())
         }
     };
 
@@ -324,7 +336,7 @@ pub fn launch_app_with_env(
         .args(&plan.args)
         .envs(&plan.env)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(stderr)
         // Ctrl+C or closing the terminal must not reach the app.
         .process_group(0)
@@ -337,16 +349,18 @@ pub fn launch_app_with_env(
                 return Ok(());
             }
             let output = read_log_tail(&log_path);
-            let detail = output.trim();
-            let hint = if detail.to_ascii_lowercase().contains("fuse") {
-                "\nHint: Turn on 'Run Without FUSE' in the app's launch settings, or install fuse2."
-            } else {
-                ""
-            };
-            return Err(AimError::Operation(format!(
-                "'{}' exited immediately with {status}: {detail}{hint}",
-                app.name
-            )));
+            let detail = output.trim().to_owned();
+            if detail.to_ascii_lowercase().contains("fuse") {
+                return Err(AimError::FuseUnavailable {
+                    app_name: app.name.clone(),
+                    detail,
+                });
+            }
+            return Err(AimError::ExitedImmediately {
+                app_name: app.name.clone(),
+                status: status.to_string(),
+                detail,
+            });
         }
         std::thread::sleep(Duration::from_millis(40));
     }

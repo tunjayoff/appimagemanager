@@ -35,7 +35,8 @@ pub fn collect_diagnostics() -> SystemDiagnostics {
 
 /// Checks whether Type 2 AppImages can mount via FUSE2: `fusermount`, `/dev/fuse`, and
 /// `libfuse.so.2` must all be present.
-fn detect_fuse2() -> bool {
+#[must_use]
+pub(crate) fn detect_fuse2() -> bool {
     let host_arch = std::env::consts::ARCH;
     let dirs = standard_lib_dirs(host_arch);
     detect_fuse2_with(

@@ -354,14 +354,14 @@ fn resolve_mode(mode: &InstallMode) -> Result<InstallMode> {
     };
     match fs::canonicalize(dir) {
         Ok(dir) if dir.is_dir() => Ok(InstallMode::Custom { dir }),
-        Ok(_) => Err(AimError::Operation(format!(
-            "custom installation path is not a directory: {}",
-            dir.display()
-        ))),
-        Err(e) => Err(AimError::Operation(format!(
-            "cannot use custom installation directory {}: {e}",
-            dir.display()
-        ))),
+        Ok(_) => Err(AimError::CustomDirUnavailable {
+            path: dir.clone(),
+            reason: "path is not a directory".to_owned(),
+        }),
+        Err(e) => Err(AimError::CustomDirUnavailable {
+            path: dir.clone(),
+            reason: e.to_string(),
+        }),
     }
 }
 

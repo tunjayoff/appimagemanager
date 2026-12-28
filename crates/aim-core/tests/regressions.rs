@@ -272,9 +272,34 @@ fn immediate_failures_still_report_stderr() {
     let Err(e) = launch_app(&app, &env.paths, &[]) else {
         panic!("launch must fail");
     };
+    assert!(
+        matches!(e, AimError::FuseUnavailable { ref app_name, ref detail } if app_name == "broken" && detail.contains("no fuse here")),
+        "expected FuseUnavailable, got {e:?}"
+    );
     let message = e.to_string();
     assert!(message.contains("no fuse here"), "{message}");
     assert!(message.contains("Hint:"), "{message}");
+
+    // Stdout-only immediate failures are captured in the launch log and returned as ExitedImmediately.
+    let stdout_app = env.script_app(
+        "stdout-fail",
+        "#!/bin/sh\necho 'fatal error on stdout'\nexit 2\n",
+    );
+    let Err(e) = launch_app(&stdout_app, &env.paths, &[]) else {
+        panic!("stdout-fail launch must fail");
+    };
+    assert!(
+        matches!(
+            e,
+            AimError::ExitedImmediately {
+                ref app_name,
+                ref detail,
+                ..
+            } if app_name == "stdout-fail" && detail.contains("fatal error on stdout")
+        ),
+        "expected ExitedImmediately with stdout detail, got {e:?}"
+    );
+    assert!(read(&env.paths.launch_log("stdout-fail")).contains("fatal error on stdout"));
 }
 
 fn bwrap_works() -> bool {
@@ -399,7 +424,14 @@ fn m5_custom_directory_is_stored_as_an_absolute_path() {
     };
     assert!(matches!(
         env.install(&image, missing),
-        Err(AimError::Operation(_))
+        Err(AimError::CustomDirUnavailable { .. })
+    ));
+
+    let not_a_dir = env.path("regular-file");
+    write(&not_a_dir, "x");
+    assert!(matches!(
+        env.install(&image, InstallMode::Custom { dir: not_a_dir }),
+        Err(AimError::CustomDirUnavailable { .. })
     ));
 }
 
