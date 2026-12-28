@@ -16,7 +16,15 @@ pub fn pick_files(window: &adw::ApplicationWindow, purpose: PickFiles, tx: &Tx) 
     filter.add_suffix("AppImage");
     let filters = gio::ListStore::new::<gtk4::FileFilter>();
     filters.append(&filter);
-    let dialog = gtk4::FileDialog::builder().filters(&filters).build();
+    // The extension is only a convention; the file itself is inspected either way.
+    let all = gtk4::FileFilter::new();
+    all.set_name(Some(&t("picker_all_files")));
+    all.add_pattern("*");
+    filters.append(&all);
+    let dialog = gtk4::FileDialog::builder()
+        .filters(&filters)
+        .default_filter(&filter)
+        .build();
     let tx = tx.clone();
     match purpose {
         PickFiles::Install => {

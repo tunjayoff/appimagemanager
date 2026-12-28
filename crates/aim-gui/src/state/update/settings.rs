@@ -34,9 +34,20 @@ impl Model {
             .unwrap_or_else(|| self.paths.default_watch_dir.clone())
     }
 
+    /// The folder that is being watched, if any.
+    pub(super) fn watched_dir(&self) -> Option<PathBuf> {
+        self.settings.watch_folder_enabled.then(|| self.watch_dir())
+    }
+
+    /// Files in the watched folder are listed too, so they can be found after the toast is gone.
+    pub(super) fn discover_recent(&self, out: &mut Out) {
+        out.effect(Effect::DiscoverRecent(self.watched_dir()));
+    }
+
     pub(super) fn set_watch_enabled(&mut self, on: bool, out: &mut Out) {
         if self.edit_settings(out, |s| s.watch_folder_enabled = on) {
-            out.effect(Effect::Watch(on.then(|| self.watch_dir())));
+            out.effect(Effect::Watch(self.watched_dir()));
+            self.discover_recent(out);
             out.change(Change::Preferences);
         }
     }
@@ -44,7 +55,8 @@ impl Model {
     pub(super) fn set_watch_folder(&mut self, folder: Option<PathBuf>, out: &mut Out) {
         if self.edit_settings(out, |s| s.watch_folder_path = folder) {
             if self.settings.watch_folder_enabled {
-                out.effect(Effect::Watch(Some(self.watch_dir())));
+                out.effect(Effect::Watch(self.watched_dir()));
+                self.discover_recent(out);
             }
             out.change(Change::Preferences);
         }
@@ -69,7 +81,13 @@ impl Model {
 
     pub(super) fn begin_close(&mut self, out: &mut Out) {
         self.closing = true;
-        let ids: Vec<Uuid> = self.drafts.keys().copied().collect();
+        // Failed drafts are not tried again, or a full disk would keep the window open forever.
+        let ids: Vec<Uuid> = self
+            .drafts
+            .iter()
+            .filter(|(_, draft)| draft.is_dirty())
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             self.save_draft(id, out);
         }

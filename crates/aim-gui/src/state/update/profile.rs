@@ -63,13 +63,14 @@ impl Model {
         let Some(draft) = self.drafts.get_mut(&id) else {
             return;
         };
-        if !draft.is_dirty() {
+        if !draft.is_dirty() && !draft.failed {
             return;
         }
         if busy || draft.saving.is_some() {
             draft.flush_pending = true;
         } else if unchanged {
             draft.saved_rev = draft.rev;
+            draft.failed = false;
         } else {
             draft.saving = Some(draft.rev);
             out.effect(Effect::SaveProfile {
@@ -90,8 +91,9 @@ impl Model {
     ) {
         if let Some(draft) = self.drafts.get_mut(&id) {
             draft.saving = None;
-            // A failed revision is given up as well; retrying forever would block closing.
+            // A failed revision is not dirty either, because retrying forever would block closing.
             draft.saved_rev = rev;
+            draft.failed = result.is_err();
         }
         match result {
             Ok(record) => {
@@ -127,12 +129,10 @@ impl Model {
         }
     }
 
-    /// Keeps drafts with invalid rows, so they are still there when the page is reopened.
+    /// Keeps drafts with invalid rows or unsaved edits, so they are still there when the page is
+    /// reopened.
     pub(super) fn forget_draft_if_done(&mut self, id: Uuid) {
-        if self.ui.detail != Some(id)
-            && self.drafts.get(&id).is_some_and(|draft| {
-                !draft.is_dirty() && draft.saving.is_none() && draft.is_valid()
-            })
+        if self.ui.detail != Some(id) && self.drafts.get(&id).is_some_and(ProfileDraft::is_settled)
         {
             self.drafts.remove(&id);
         }
@@ -149,10 +149,9 @@ impl Model {
             let Some(draft) = self.drafts.get(&id) else {
                 continue;
             };
-            let clean = !draft.is_dirty() && draft.saving.is_none() && draft.is_valid();
             let outdated = draft.build_profile(&record.launch_profile) != record.launch_profile
                 || draft.build_repo(None) != record.custom_update_repo;
-            if clean && outdated {
+            if draft.is_settled() && outdated {
                 self.drafts.insert(id, ProfileDraft::new(&record));
                 if self.ui.detail == Some(id) {
                     out.change(Change::DetailRebuild);

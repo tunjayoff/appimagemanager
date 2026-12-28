@@ -56,15 +56,20 @@ impl PreferencesDialog {
 
     /// Rebuilds the open dialog in the new language and keeps the focus on the language row.
     pub fn retranslate(&mut self, model: &Model) {
-        self.dialog.remove(&self.content.page);
-        self.content = Content::new(model, &self.tx);
+        self.rebuild(model);
         self.dialog.set_title(&t("menu_preferences"));
-        self.dialog.add(&self.content.page);
         // The row accepts the focus only once it is on screen.
         let language = self.content.language.clone();
         glib::idle_add_local_once(move || {
             language.grab_focus();
         });
+    }
+
+    /// Recreates all rows, some of which depend on the installed system tools.
+    pub fn rebuild(&mut self, model: &Model) {
+        self.dialog.remove(&self.content.page);
+        self.content = Content::new(model, &self.tx);
+        self.dialog.add(&self.content.page);
     }
 
     pub fn sync(&self, model: &Model) {

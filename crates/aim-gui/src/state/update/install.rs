@@ -195,14 +195,29 @@ impl Model {
         out.change(Change::Install);
     }
 
+    /// Installs every file that is ready, but of several versions of one app only the newest.
     pub(super) fn install_all(&mut self, out: &mut Out) {
+        let superseded: Vec<ItemId> = self
+            .install
+            .iter()
+            .flat_map(|session| &session.items)
+            .filter(|item| self.superseded_by(item).is_some())
+            .map(|item| item.id)
+            .collect();
         let ids: Vec<ItemId> = self
             .install
             .iter()
             .flat_map(|session| &session.items)
             .filter(|item| self.is_installable(item))
             .map(|item| item.id)
+            .filter(|id| !superseded.contains(id))
             .collect();
+        // Otherwise the queue would offer them again after the newer version is installed.
+        for id in superseded {
+            if let Some(item) = self.install.as_mut().and_then(|s| s.item_mut(id)) {
+                item.status = ItemStatus::Skipped;
+            }
+        }
         self.install_items(&ids, out);
     }
 
@@ -263,10 +278,14 @@ impl Model {
                 Err(e) => ItemStatus::Failed(e),
             };
         }
-        if session.is_running() {
-            return;
-        }
+        self.report_session(out);
+    }
 
+    /// Sums up the installation once its last file is done.
+    pub(super) fn report_session(&mut self, out: &mut Out) {
+        let Some(session) = self.install.as_mut().filter(|s| !s.is_running()) else {
+            return;
+        };
         out.change(Change::Announce(install_summary(session)));
         if session.visible {
             // Files that were added meanwhile still need a decision.
@@ -312,24 +331,31 @@ impl Model {
         match result {
             Ok(()) => {
                 out.toast(t("toast_trashed"));
-                out.effect(Effect::DiscoverRecent);
+                self.discover_recent(out);
             }
             Err(e) => out.error(t("toast_trash_failed"), e),
         }
     }
+
+    /// Offers to install a file that appeared in the watched folder.
+    pub(super) fn watch_detected(&self, path: PathBuf, out: &mut Out) {
+        self.discover_recent(out);
+        // Updating an app that was left in place replaces its file, and so does the library.
+        let is_ours = path.starts_with(&self.paths.library_dir)
+            || self.apps.iter().any(|app| app.record.install_path == path);
+        if is_ours {
+            return;
+        }
+        out.change(Change::NotifyNewFile(path.clone()));
+        let name = file_name(&path);
+        out.toast_with(
+            tf("toast_watch_detected", &[("name", &name)]),
+            ToastAction::Install(path),
+        );
+    }
 }
 
-/// Offers to install a file that appeared in the watched folder.
-pub(super) fn watch_detected(path: PathBuf, out: &mut Out) {
-    out.effect(Effect::DiscoverRecent);
-    let name = file_name(&path);
-    out.toast_with(
-        tf("toast_watch_detected", &[("name", &name)]),
-        ToastAction::Install(path),
-    );
-}
-
-fn file_name(path: &Path) -> String {
+pub fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()

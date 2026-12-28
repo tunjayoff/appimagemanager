@@ -5,6 +5,7 @@ mod drop_overlay;
 mod layout;
 mod pickers;
 mod sidebar;
+mod toasts;
 
 use crate::dialogs::install::InstallDialog;
 use crate::dialogs::preferences::PreferencesDialog;
@@ -16,10 +17,11 @@ use crate::pages::maintenance::MaintenancePage;
 use crate::state::effects::EffectRunner;
 use crate::state::model::{Filter, Layout, Model, RootPage};
 use crate::state::msg::{Change, Msg, Toast, ToastAction, Tx};
+use crate::state::update::file_name;
 use crate::state::view_model::unmanaged_recent;
 use crate::widgets::recent_list::recent_list;
 use crate::widgets::restore_scroll;
-use aim_core::i18n::{self, t};
+use aim_core::i18n::{self, t, tf};
 use aim_core::model::{APP_NAME, ThemePreference};
 use drop_overlay::DropOverlay;
 use gtk4::prelude::*;
@@ -28,6 +30,11 @@ use layout::{AdaptiveWidgets, LayoutBin};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use sidebar::Sidebar;
+use std::path::Path;
+use toasts::Toasts;
+
+/// Only the latest new file is announced; the others are in the list of recent files.
+const NEW_FILE_NOTIFICATION: &str = "new-appimage";
 
 /// Creates the window and starts the main loop, which owns the model and all widgets.
 pub fn start(
@@ -55,6 +62,10 @@ pub fn start(
     let sender = tx.clone();
     window.connect_is_active_notify(move |window| {
         if window.is_active() {
+            // The toast and the list of recent files say the same.
+            if let Some(app) = window.application() {
+                app.withdraw_notification(NEW_FILE_NOTIFICATION);
+            }
             sender.send(Msg::WindowFocused);
         }
     });
@@ -67,6 +78,7 @@ pub fn start(
         tx,
         Dialogs::default(),
         LayoutBin::new(&window),
+        Toasts::new(&window),
     );
     tx.send(Msg::Started);
     glib::MainContext::default().spawn_local(run(model, shell, effects, messages));
@@ -107,7 +119,7 @@ struct Dialogs {
 struct Shell {
     window: adw::ApplicationWindow,
     tx: Tx,
-    toasts: adw::ToastOverlay,
+    toasts: Toasts,
     split: adw::OverlaySplitView,
     /// Reports that the user closed the floating sidebar with a click next to it or a swipe.
     split_handler: glib::SignalHandlerId,
@@ -147,6 +159,7 @@ impl Shell {
         tx: &Tx,
         dialogs: Dialogs,
         mut layout: LayoutBin,
+        toasts: Toasts,
     ) -> Self {
         let library = LibraryPage::new(model, tx);
         let maintenance = MaintenancePage::new(model, tx);
@@ -182,8 +195,7 @@ impl Shell {
         let drop_overlay = DropOverlay::new();
         let overlay = gtk4::Overlay::builder().child(&split).build();
         overlay.add_overlay(&drop_overlay.root);
-        let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&overlay));
+        toasts.overlay.set_child(Some(&overlay));
         let adaptive = AdaptiveWidgets {
             split: split.clone(),
             title: root.title.clone(),
@@ -192,7 +204,7 @@ impl Shell {
             view_switch: library.view_switch.clone(),
             row_buttons: maintenance.row_buttons.clone(),
         };
-        layout.show(&toasts, adaptive, tx);
+        layout.show(&toasts.overlay, adaptive, tx);
 
         let mut shell = Self {
             window: window.clone(),
@@ -222,7 +234,14 @@ impl Shell {
         let positions = self
             .scroll_adjustments()
             .map(|adj| adj.map(|adj| adj.value()));
-        let mut shell = Self::build(&self.window, model, &self.tx, self.dialogs, self.layout);
+        let mut shell = Self::build(
+            &self.window,
+            model,
+            &self.tx,
+            self.dialogs,
+            self.layout,
+            self.toasts,
+        );
         for (adjustment, position) in shell.scroll_adjustments().iter().zip(positions) {
             if let (Some(adjustment), Some(position)) = (adjustment, position) {
                 restore_scroll(adjustment, position);
@@ -267,6 +286,15 @@ impl Shell {
                 self.library.sync_recent(model);
                 self.sidebar.sync_recent(model);
                 self.sync_recent(model);
+            }
+            Change::System => {
+                self.maintenance.sync(model);
+                self.sidebar.sync_system(model);
+                self.with_detail(|page| page.rebuild(model));
+                if let Some(preferences) = &mut self.dialogs.preferences {
+                    preferences.rebuild(model);
+                }
+                self.sync_install(model);
             }
             Change::Route => self.sync_route(model, true),
             Change::DetailStatus => self.with_detail(|page| page.sync_status(model)),
@@ -323,12 +351,17 @@ impl Shell {
                 confirm::cleanup_dialog(&items, &model.paths.home_dir, &self.tx)
                     .present(Some(&self.window));
             }
+            Change::ConfirmRename { app, name, found } => {
+                confirm::rename_dialog(app, &name, &found, &self.tx).present(Some(&self.window));
+            }
+            Change::NotifyNewFile(path) => self.notify_new_file(&path),
             Change::OpenFolder(path) => pickers::open_folder(&self.window, &path, &self.tx),
             Change::OpenUri(uri) => pickers::open_uri(&self.window, &uri, &self.tx),
             Change::Copy(text) => self.window.clipboard().set_text(&text),
             Change::Toast(toast) => self.show_toast(toast),
             Change::Announce(text) => {
                 self.toasts
+                    .overlay
                     .upcast_ref::<gtk4::Widget>()
                     .announce(&text, gtk4::AccessibleAnnouncementPriority::Medium);
             }
@@ -503,7 +536,27 @@ impl Shell {
                 ToastAction::ShowUpdates => tx.send(Msg::SetFilter(Filter::Updates)),
             });
         }
-        self.toasts.add_toast(widget);
+        self.toasts.show(&self.window, widget);
+    }
+
+    /// Toasts are gone after a few seconds, so nobody would notice them in the background.
+    fn notify_new_file(&self, path: &Path) {
+        let Some(app) = self
+            .window
+            .application()
+            .filter(|_| !self.window.is_active())
+        else {
+            return;
+        };
+        let name = file_name(path);
+        let notification = gio::Notification::new(&tf("toast_watch_detected", &[("name", &name)]));
+        notification.set_body(Some(&t("notify_new_file")));
+        let uri = gio::File::for_path(path).uri();
+        notification.set_default_action_and_target_value(
+            &format!("app.{}", actions::INSPECT),
+            Some(&uri.to_variant()),
+        );
+        app.send_notification(Some(NEW_FILE_NOTIFICATION), &notification);
     }
 }
 

@@ -2,7 +2,9 @@ use super::{close_button, dialog_page};
 use crate::state::install::{InstallSession, ItemStatus, QueueItem, UpgradeKind};
 use crate::state::model::Model;
 use crate::state::msg::{Msg, Tx};
-use crate::state::view_model::{block_reason, format_bytes, tn};
+use crate::state::view_model::{
+    block_reason, format_bytes, install_block_text, superseded_text, tn,
+};
 use crate::widgets::{action_row, embedded_icon, icon_button, remove_children};
 use aim_core::i18n::{t, tf};
 use gtk4::prelude::*;
@@ -46,7 +48,7 @@ impl QueuePage {
         let ready = session
             .items
             .iter()
-            .filter(|item| model.is_installable(item))
+            .filter(|item| model.is_installable(item) && model.superseded_by(item).is_none())
             .count();
         self.install.set_label(&tn("btn_install_count", ready));
         self.install.set_sensitive(ready > 0);
@@ -79,7 +81,7 @@ impl QueuePage {
             image.add_css_class(class);
             row.add_suffix(&image);
         };
-        let blocked = model.mismatched_target(item).is_some();
+        let blocked = model.install_block(item).is_some() || model.superseded_by(item).is_some();
         match &item.status {
             ItemStatus::Inspecting | ItemStatus::Installing => {
                 row.add_suffix(&gtk4::Spinner::builder().spinning(true).build());
@@ -127,11 +129,11 @@ fn subtitle(model: &Model, item: &QueueItem) -> String {
             let Some(meta) = &item.meta else {
                 return String::new();
             };
-            if let Some(expected) = model.mismatched_target(item) {
-                return tf(
-                    "install_mismatch",
-                    &[("expected", &expected.name), ("found", &meta.name)],
-                );
+            if let Some(block) = model.install_block(item) {
+                return install_block_text(&block, meta);
+            }
+            if let Some(newer) = model.superseded_by(item) {
+                return superseded_text(newer);
             }
             let new = meta.version.as_deref().unwrap_or_default();
             let installed = model
