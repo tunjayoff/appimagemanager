@@ -19,16 +19,32 @@ AppImages are not executed to find out their name, icon, version or update sourc
 the SquashFS image are parsed in Rust. This project forbids `unsafe` in its own code, but its
 dependencies use it, and SQLite is written in C.
 
-Desktop entries and icons are read up to 16 MiB each. Text from AppImages and release notes is shown
-literally, not as markup.
+Desktop entries and icons larger than 16 MiB are rejected rather than truncated. Text from AppImages
+and release notes is shown literally in the GUI (not as markup), and terminal control/escape
+sequences and Unicode bidi overrides are escaped in human-readable CLI output.
 
-## Unpacking
+## Unpacking and integration
 
-- A path with `..`, or a relative link that leads out of the app's folder, aborts the installation.
+- A path with `..`, duplicate archive paths, root-level `.aim_managed` entries, or a relative link
+  (including chained links) that leads out of the app's folder aborts the installation.
 - Absolute links are skipped.
-- Before each write, the real location of the parent directory is checked, so an archive cannot plant
-  a link and then write through it.
+- Before each write, the real location of the parent directory is checked, deferred directory
+  permission changes verify `symlink_metadata().is_dir()`, and after extraction every symlink is
+  resolved to confirm it stays inside the app's folder. The `.aim_managed` marker is created
+  exclusively (`create_new(true)`) after removing any pre-existing entry.
+- Unpacking enforces limits on total extracted size, entry count and compression ratio to defend
+  against decompression bombs.
 - Permissions are limited to `0755`. Setuid, setgid, sticky and world-writable bits are dropped.
+  Making a registered or launched AppImage executable adds only the owner execute bit (`0100`).
+- Command shadowing protection: if a command with the same slug already exists elsewhere on `PATH`
+  (including `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`), AppImage Manager avoids shadowing it by
+  using `<slug>-appimage` (or refusing the conflict) instead of placing a colliding wrapper in
+  `~/.local/bin` or `/usr/local/bin`.
+- When rewriting `.desktop` entries, a strict section allowlist keeps only exact `[Desktop Entry]`
+  (at most once) and `[Desktop Action <name>]` (`A-Za-z0-9-` only), dropping all other sections and
+  malformed `[`-prefixed headers (such as KDE KConfig `[\x44esktop Entry]`, `[Desktop Entry]x`,
+  `[Desktop Entry] [x` and `[Desktop Entry][$i]`). Invalid keys, localized/shell-expanded
+  `Exec[...]` / `Exec[$e]` variants, and `X-KDE-SubstituteUID` / `X-KDE-Username` are stripped.
 
 ## System-wide installs
 
@@ -44,15 +60,34 @@ writes only below these directories:
 - `/usr/local/share/applications`
 - `/usr/share/icons/hicolor`
 
-It can also delete apps of version 1 from `/opt/appimage-manager-apps` and `.desktop` files from
-`/usr/share/applications`. It does not replace commands in `/usr/local/bin` that AppImage Manager did
-not create.
+Its security checks enforce:
+
+- Target paths in `/opt/appimage-manager`, `/usr/local/bin` and `/usr/local/share/applications` must
+  be direct single-level children beneath canonicalized allowed roots; recursive copies reject links
+  that escape the destination.
+- Source files and directories are validated without following symlinks (`O_NOFOLLOW`), checked for
+  expected file type and ownership (`PKEXEC_UID`), and written through temporary files with explicit
+  permissions (`0755`/`0644`) and atomic `rename` (never copying special bits or following destination
+  symlinks).
+- System-wide upgrades stage into `/opt/appimage-manager/.tmp*` and swap atomically, restoring the
+  previous version if any step fails.
+- It can also delete apps of version 1 from `/opt/appimage-manager-apps` and `.desktop` files from
+  `/usr/share/applications`. Deletions verify AppImage Manager ownership (`.aim_managed`, managed
+  `.desktop` markers, managed bin wrappers, `appimagemanager-` icon prefix), never replace foreign
+  commands in `/usr/local/bin`, and refuse to shadow system commands in `/usr/bin`, `/bin`,
+  `/usr/sbin` or `/sbin`.
 
 ## Updates
 
-Updates are downloaded over HTTPS from GitHub Releases, and only when you ask for them. If GitHub
-lists a SHA-256 digest for the file, the download has to match it. If it lists none, there is nothing
-to compare with.
+Updates are fetched from GitHub Releases only when you ask for them. The HTTP client enforces
+`https_only(true)`, blocking plain HTTP URLs and HTTPS-to-HTTP redirects. Downloads enforce the
+announced `asset_size` (both during streaming and as an exact final size check) as well as a hard
+4 GiB safety ceiling.
+
+If GitHub lists a SHA-256 digest for the file, the download is hashed while streaming and must match
+it. If no digest is listed or the digest format is unrecognized, a warning is logged and the download
+cannot be verified. Optional `GITHUB_TOKEN`/`GH_TOKEN` credentials are sent only to the GitHub API,
+never to asset download URLs.
 
 ## What this does not protect against
 
@@ -72,6 +107,15 @@ The optional sandbox runs an app through [Bubblewrap](https://github.com/contain
 keeps a well-behaved app away from your files. It is not a barrier against an app that tries to get
 out.
 
+When sandboxing is enabled for a user-installed app, both its menu entry and its terminal command
+(`~/.local/bin/<slug>`) invoke `appimagemanager run`, so the sandbox is enforced from the terminal as
+well as the desktop menu. Application and profile environment variables (including `[Desktop Action]`
+overrides) are passed via `bwrap --setenv` rather than to `bwrap`'s own environment, preventing
+untrusted variables such as `LD_PRELOAD` from executing outside the sandbox. Note that values passed
+through `bwrap --setenv` appear on `bwrap`'s command line and are therefore visible to other local
+users in `/proc/<pid>/cmdline`; do not place secrets or API tokens in a launch profile on shared
+multi-user systems.
+
 | Resource | Inside the sandbox |
 | --- | --- |
 | Home folder | An empty one per app. Read access to the real one can be turned on. |
@@ -79,13 +123,15 @@ out.
 | `/usr`, `/etc`, `/opt`, `/sys` | Visible, read-only |
 | Other processes | Hidden (separate PID namespace) |
 | Network, graphics, audio | On by default, one switch each |
+| Environment & IPC | Inherits existing session environment variables and shares the IPC namespace |
 | Wayland and X11 sockets | Reachable. X11 lets an app watch the input and windows of other X11 apps. |
 | D-Bus session bus | Always reachable, not filtered |
 
-The last row is a deliberate trade-off. Notifications, portals and other desktop features need the
-bus, and filtering it would take a proxy that is not part of this project. The cost is that a
-sandboxed app can ask other programs in your session to open files or start commands outside the
-sandbox. If that matters to you, use a Flatpak with a filtered bus or a virtual machine.
+The last rows are deliberate trade-offs. Notifications, portals and other desktop features need the
+D-Bus session bus, and filtering it would take a proxy that is not part of this project. The cost is
+that a sandboxed app can ask other programs in your session to open files or start commands outside
+the sandbox, and can read inherited session environment variables. If that matters to you, use a
+Flatpak with a filtered bus or a virtual machine.
 
 The menu entry of a system-wide app is shared by all users and starts the app without the sandbox.
 Launch it from AppImage Manager or with `appimagemanager run` to apply your settings.

@@ -1680,6 +1680,7 @@ mod tests {
             ("Legacy.AppImage", "Legacy", "legacy"),
             ("Legacy-1.1-x86_64.AppImage", "Legacy", "legacy"),
             ("My-Cool_App-2.0.AppImage", "My Cool App", "my-cool-app"),
+            ("7zip.AppImage", "7zip", "7zip"),
         ] {
             let candidate = UpdateCandidate {
                 app_id: uuid::Uuid::nil(),

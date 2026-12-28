@@ -268,13 +268,62 @@ fn c4_app_survives_writing_to_stderr_after_the_launcher_returned() {
 #[test]
 fn immediate_failures_still_report_stderr() {
     let env = Env::new();
-    let app = env.script_app("broken", "#!/bin/sh\necho 'no fuse here' >&2\nexit 3\n");
-    let Err(e) = launch_app(&app, &env.paths, &[]) else {
+    // An extracted app writing "Connection refused" (contains "fuse") must report
+    // ExitedImmediately with its real exit status, never FuseUnavailable.
+    let refused = env.script_app(
+        "refused",
+        "#!/bin/sh\necho 'error: Connection refused by database' >&2\nexit 3\n",
+    );
+    let Err(e) = launch_app(&refused, &env.paths, &[]) else {
         panic!("launch must fail");
     };
-    let message = e.to_string();
-    assert!(message.contains("no fuse here"), "{message}");
-    assert!(message.contains("Hint:"), "{message}");
+    assert!(
+        matches!(
+            e,
+            AimError::ExitedImmediately {
+                ref app_name,
+                ref status,
+                ref detail,
+            } if app_name == "refused"
+                && status.contains('3')
+                && detail.contains("Connection refused by database")
+        ),
+        "expected ExitedImmediately, got {e:?}"
+    );
+
+    // Extracted apps never use FUSE, even if their output mentions libfuse.so.2.
+    let extracted_fuse = env.script_app(
+        "extracted-fuse",
+        "#!/bin/sh\necho 'dlopen(): error loading libfuse.so.2' >&2\nexit 127\n",
+    );
+    let Err(e) = launch_app(&extracted_fuse, &env.paths, &[]) else {
+        panic!("launch must fail");
+    };
+    assert!(
+        matches!(e, AimError::ExitedImmediately { .. }),
+        "extracted app must not report FuseUnavailable: {e:?}"
+    );
+
+    // Stdout-only immediate failures are captured in the launch log and returned as ExitedImmediately.
+    let stdout_app = env.script_app(
+        "stdout-fail",
+        "#!/bin/sh\necho 'fatal error on stdout'\nexit 2\n",
+    );
+    let Err(e) = launch_app(&stdout_app, &env.paths, &[]) else {
+        panic!("stdout-fail launch must fail");
+    };
+    assert!(
+        matches!(
+            e,
+            AimError::ExitedImmediately {
+                ref app_name,
+                ref detail,
+                ..
+            } if app_name == "stdout-fail" && detail.contains("fatal error on stdout")
+        ),
+        "expected ExitedImmediately with stdout detail, got {e:?}"
+    );
+    assert!(read(&env.paths.launch_log("stdout-fail")).contains("fatal error on stdout"));
 }
 
 fn bwrap_works() -> bool {
@@ -399,7 +448,14 @@ fn m5_custom_directory_is_stored_as_an_absolute_path() {
     };
     assert!(matches!(
         env.install(&image, missing),
-        Err(AimError::Operation(_))
+        Err(AimError::CustomDirUnavailable { .. })
+    ));
+
+    let not_a_dir = env.path("regular-file");
+    write(&not_a_dir, "x");
+    assert!(matches!(
+        env.install(&image, InstallMode::Custom { dir: not_a_dir }),
+        Err(AimError::CustomDirUnavailable { .. })
     ));
 }
 

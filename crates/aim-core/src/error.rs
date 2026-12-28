@@ -79,7 +79,10 @@ pub enum AimError {
         detail: String,
     },
 
-    #[error("'{app_name}' requires FUSE to run: {detail}")]
+    #[error(
+        "'{app_name}' requires FUSE to run: {detail}\n\
+         Hint: Turn on 'Run Without FUSE' in the app's launch settings, or install fuse2."
+    )]
     FuseUnavailable { app_name: String, detail: String },
 
     #[error("custom installation directory '{path}' is unavailable: {reason}")]

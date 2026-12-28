@@ -59,7 +59,7 @@ impl HostSession {
         let env_path = |key: &str| std::env::var_os(key).map(PathBuf::from);
         Self {
             bwrap: which("bwrap").ok(),
-            fuse_available: which("fusermount").is_ok() || which("fusermount3").is_ok(),
+            fuse_available: crate::diagnostics::detect_fuse2(),
             runtime_dir: env_path("XDG_RUNTIME_DIR"),
             wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
             xauthority: Some(
@@ -292,6 +292,22 @@ pub fn launch_app_with_env(
     passthrough_args: &[String],
     extra_env: &[(String, String)],
 ) -> Result<()> {
+    launch_app_with_session(
+        app,
+        paths,
+        passthrough_args,
+        extra_env,
+        &HostSession::detect(paths),
+    )
+}
+
+fn launch_app_with_session(
+    app: &AppRecord,
+    paths: &AppPaths,
+    passthrough_args: &[String],
+    extra_env: &[(String, String)],
+    host: &HostSession,
+) -> Result<()> {
     if !app.executable_path.exists() {
         return Err(AimError::NotFound(format!(
             "executable not found at {}",
@@ -300,7 +316,7 @@ pub fn launch_app_with_env(
     }
     ensure_executable(&app.executable_path);
 
-    let plan = build_launch_plan_with_env(app, paths, passthrough_args, extra_env)?;
+    let plan = plan_for_session(app, paths, passthrough_args, extra_env, host)?;
     if app.launch_profile.sandbox.enabled && !app.launch_profile.sandbox.allow_home_ro {
         DirBuilder::new()
             .recursive(true)
@@ -308,14 +324,26 @@ pub fn launch_app_with_env(
             .create(paths.sandbox_home(&app.slug))?;
     }
 
-    // A pipe would break as soon as we stop reading it: the app's next write to stderr would
-    // raise SIGPIPE. A file stays writable for as long as the app runs.
+    // A pipe would break as soon as we stop reading it: the app's next write to stdout/stderr
+    // would raise SIGPIPE. A file stays writable for as long as the app runs.
     let log_path = paths.launch_log(&app.slug);
-    let stderr = match open_launch_log(&log_path) {
-        Ok(file) => Stdio::from(file),
+    let (stdout, stderr) = match open_launch_log(&log_path) {
+        Ok(stderr_file) => {
+            let stdout = match stderr_file.try_clone() {
+                Ok(stdout_file) => Stdio::from(stdout_file),
+                Err(e) => {
+                    warn!(
+                        "Could not clone launch log handle {}: {e}",
+                        log_path.display()
+                    );
+                    Stdio::null()
+                }
+            };
+            (stdout, Stdio::from(stderr_file))
+        }
         Err(e) => {
             warn!("Could not open launch log {}: {e}", log_path.display());
-            Stdio::null()
+            (Stdio::null(), Stdio::null())
         }
     };
 
@@ -324,7 +352,7 @@ pub fn launch_app_with_env(
         .args(&plan.args)
         .envs(&plan.env)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(stderr)
         // Ctrl+C or closing the terminal must not reach the app.
         .process_group(0)
@@ -337,16 +365,8 @@ pub fn launch_app_with_env(
                 return Ok(());
             }
             let output = read_log_tail(&log_path);
-            let detail = output.trim();
-            let hint = if detail.to_ascii_lowercase().contains("fuse") {
-                "\nHint: Turn on 'Run Without FUSE' in the app's launch settings, or install fuse2."
-            } else {
-                ""
-            };
-            return Err(AimError::Operation(format!(
-                "'{}' exited immediately with {status}: {detail}{hint}",
-                app.name
-            )));
+            let detail = output.trim().to_owned();
+            return Err(classify_immediate_exit(app, &plan, status, detail));
         }
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -356,6 +376,46 @@ pub fn launch_app_with_env(
         let _ = child.wait();
     });
     Ok(())
+}
+
+fn classify_immediate_exit(
+    app: &AppRecord,
+    plan: &LaunchPlan,
+    status: std::process::ExitStatus,
+    detail: String,
+) -> AimError {
+    let used_extract_and_run = app.launch_profile.sandbox.enabled
+        || plan.env.contains_key("APPIMAGE_EXTRACT_AND_RUN")
+        || std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some_and(|v| !v.is_empty() && v != "0");
+    let may_use_fuse = !app.install_mode.is_extracted() && !used_extract_and_run;
+    if may_use_fuse && looks_like_fuse_error(&detail) {
+        return AimError::FuseUnavailable {
+            app_name: app.name.clone(),
+            detail,
+        };
+    }
+    AimError::ExitedImmediately {
+        app_name: app.name.clone(),
+        status: status.to_string(),
+        detail,
+    }
+}
+
+/// Recognises known AppImage FUSE runtime errors without matching unrelated words like "refused".
+fn looks_like_fuse_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "libfuse.so.2",
+        "libfuse.so",
+        "/dev/fuse",
+        "fusermount",
+        "appimages require fuse",
+        "cannot mount appimage",
+        "dlopen(): error loading libfuse",
+        "fuse: ",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn ensure_executable(path: &Path) {
@@ -674,6 +734,105 @@ mod tests {
         assert_eq!(
             p.env.get("DESKTOPINTEGRATION").map(String::as_str),
             Some("1")
+        );
+    }
+
+    #[test]
+    fn fuse_error_classification_ignores_refused_and_extracted_apps() {
+        for matched in [
+            "dlopen(): error loading libfuse.so.2",
+            "AppImages require FUSE to run.",
+            "fusermount: fuse device not found",
+            "fuse: failed to open /dev/fuse: Permission denied",
+            "Cannot mount AppImage, please check your FUSE setup.",
+        ] {
+            assert!(looks_like_fuse_error(matched), "should match: {matched}");
+        }
+        for unrelated in [
+            "error: Connection refused by database",
+            "permission refused",
+            "confusion in config",
+            "no fuse here",
+        ] {
+            assert!(
+                !looks_like_fuse_error(unrelated),
+                "must not match: {unrelated}"
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let paths = AppPaths::from_roots(
+            tmp.path().to_path_buf(),
+            &tmp.path().join("cfg"),
+            &tmp.path().join("data"),
+            &tmp.path().join("cache"),
+        );
+        let write_script = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            assert!(fs::write(&p, body).is_ok());
+            assert!(fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).is_ok());
+            p
+        };
+        let host_with_fuse = HostSession {
+            fuse_available: true,
+            ..HostSession::default()
+        };
+
+        // 1) Unextracted app without APPIMAGE_EXTRACT_AND_RUN + real libfuse.so.2 error -> FuseUnavailable.
+        let fuse_script = write_script(
+            "fuse-fail.AppImage",
+            "#!/bin/sh\necho 'dlopen(): error loading libfuse.so.2' >&2\nexit 127\n",
+        );
+        let lib_app = app(
+            InstallMode::Library,
+            &fuse_script.to_string_lossy(),
+            &fuse_script.to_string_lossy(),
+        );
+        let err = launch_app_with_session(&lib_app, &paths, &[], &[], &host_with_fuse);
+        assert!(
+            matches!(err, Err(AimError::FuseUnavailable { ref detail, .. }) if detail.contains("libfuse.so.2")),
+            "expected FuseUnavailable, got {err:?}"
+        );
+
+        // 2) Same app with extract_and_run=true -> ExitedImmediately (FUSE was bypassed).
+        let mut extract_run_app = lib_app.clone();
+        extract_run_app.launch_profile.extract_and_run = true;
+        let err = launch_app_with_session(&extract_run_app, &paths, &[], &[], &host_with_fuse);
+        assert!(
+            matches!(err, Err(AimError::ExitedImmediately { .. })),
+            "expected ExitedImmediately when extract_and_run=true, got {err:?}"
+        );
+
+        // 3) Extracted app printing libfuse.so.2 -> ExitedImmediately (extracted mode never uses FUSE).
+        let extracted_app = app(
+            InstallMode::ExtractUser,
+            &tmp.path().to_string_lossy(),
+            &fuse_script.to_string_lossy(),
+        );
+        let err = launch_app_with_session(&extracted_app, &paths, &[], &[], &host_with_fuse);
+        assert!(
+            matches!(err, Err(AimError::ExitedImmediately { .. })),
+            "expected ExitedImmediately for extracted app, got {err:?}"
+        );
+
+        // 4) Unextracted app printing "Connection refused" -> ExitedImmediately, not FuseUnavailable.
+        let refused_script = write_script(
+            "refused.AppImage",
+            "#!/bin/sh\necho 'error: Connection refused by database' >&2\nexit 1\n",
+        );
+        let refused_app = app(
+            InstallMode::Library,
+            &refused_script.to_string_lossy(),
+            &refused_script.to_string_lossy(),
+        );
+        let err = launch_app_with_session(&refused_app, &paths, &[], &[], &host_with_fuse);
+        assert!(
+            matches!(
+                err,
+                Err(AimError::ExitedImmediately { ref detail, .. })
+                    if detail.contains("Connection refused")
+            ),
+            "expected ExitedImmediately for Connection refused, got {err:?}"
         );
     }
 }
