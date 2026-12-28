@@ -10,6 +10,7 @@ use crate::paths::{
 };
 use crate::privilege::{PrivilegedPlan, run_privileged_plan};
 use crate::storage::{Database, OperationLock};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,14 +90,16 @@ pub fn scan_maintenance(paths: &AppPaths, db: &Database) -> Result<Vec<LeftoverI
     let mut items = Vec::new();
 
     // 1. Scan user and system managed app directories for untracked subdirectories.
-    let app_roots: Vec<(PathBuf, bool)> = vec![
-        (paths.user_apps_dir.clone(), false),
-        (paths.v1_legacy_apps_dir.clone(), false),
-        (PathBuf::from(SYSTEM_APPS_DIR), true),
-        (PathBuf::from(SYSTEM_APPS_DIR_V1), true),
+    // Legacy v1 directories are never marked auto-cleanable because v1 records may have been
+    // skipped or not yet migrated.
+    let app_roots: Vec<(PathBuf, bool, bool)> = vec![
+        (paths.user_apps_dir.clone(), false, false),
+        (paths.v1_legacy_apps_dir.clone(), false, true),
+        (PathBuf::from(SYSTEM_APPS_DIR), true, false),
+        (PathBuf::from(SYSTEM_APPS_DIR_V1), true, true),
     ];
 
-    for (root, requires_root) in app_roots {
+    for (root, requires_root, is_legacy_v1) in app_roots {
         if !root.is_dir() {
             continue;
         }
@@ -112,7 +115,11 @@ pub fn scan_maintenance(paths: &AppPaths, db: &Database) -> Result<Vec<LeftoverI
             if known_install_paths.contains(&normalize_path(&path)) {
                 continue;
             }
-            let is_marked = path.join(MANAGED_MARKER_FILE).exists();
+            let is_marked = !is_legacy_v1
+                && path
+                    .join(MANAGED_MARKER_FILE)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file());
             let label = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -133,27 +140,25 @@ pub fn scan_maintenance(paths: &AppPaths, db: &Database) -> Result<Vec<LeftoverI
         }
     }
 
-    // 2. Scan the library for AppImages without a record.
-    for entry in fs::read_dir(&paths.library_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let path = entry.path();
-        if !path.is_file()
-            || !is_appimage_filename(&path)
-            || known_install_paths.contains(&normalize_path(&path))
-        {
-            continue;
+    // 2. Scan both v2 and legacy v1 libraries for AppImages without a record.
+    for library_root in [&paths.library_dir, &paths.v1_legacy_library_dir] {
+        for entry in fs::read_dir(library_root).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !path.is_file()
+                || !is_appimage_filename(&path)
+                || known_install_paths.contains(&normalize_path(&path))
+            {
+                continue;
+            }
+            items.push(LeftoverItem {
+                size_bytes: compute_path_size(&path),
+                label: entry.file_name().to_string_lossy().into_owned(),
+                path,
+                kind: LeftoverKind::UntrackedLibraryFile,
+                requires_root: false,
+                may_belong_to_other_user: false,
+            });
         }
-        items.push(LeftoverItem {
-            size_bytes: compute_path_size(&path),
-            label: entry.file_name().to_string_lossy().into_owned(),
-            path,
-            kind: LeftoverKind::UntrackedLibraryFile,
-            requires_root: false,
-            may_belong_to_other_user: false,
-        });
     }
 
     // 3. Scan XDG applications directories for orphaned managed `.desktop` files.
@@ -252,18 +257,38 @@ fn sandbox_leftover(path: PathBuf, app: &str) -> LeftoverItem {
 const SHARED_XDG_DIRS: &[&str] = &[
     "applications",
     "autostart",
+    "bash-completion",
+    "containers",
+    "dbus-1",
     "dconf",
+    "desktop-directories",
+    "fcitx5",
+    "fish",
     "flatpak",
     "fontconfig",
     "fonts",
+    "git",
+    "glib-2.0",
+    "gtk-3.0",
+    "gtk-4.0",
+    "gvfs-metadata",
+    "ibus",
     "icons",
     "keyrings",
+    "menus",
+    "mesa_shader_cache",
     "mime",
+    "pipewire",
+    "polkit-1",
     "pulse",
     "sounds",
     "systemd",
     "themes",
+    "thumbnails",
     "trash",
+    "vulkan",
+    "wireplumber",
+    "zsh",
 ];
 
 /// Finds potential user config/cache/data leftovers for a specific uninstalled app, including
@@ -304,6 +329,10 @@ pub fn find_user_data_leftovers(paths: &AppPaths, app_name: &str, slug: &str) ->
             continue;
         };
         for entry in entries.flatten() {
+            // Only match real directories inside XDG roots; never flag standalone files or symlinks.
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
             let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if candidates.contains(&fname) {
                 let path = entry.path();
@@ -321,11 +350,29 @@ pub fn find_user_data_leftovers(paths: &AppPaths, app_name: &str, slug: &str) ->
     found
 }
 
+/// Detailed outcome of removing a batch of leftover items.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftoverRemovalOutcome {
+    pub removed: Vec<PathBuf>,
+    pub skipped_in_use: Vec<PathBuf>,
+    pub failed: Vec<PathBuf>,
+}
+
 /// Removes selected leftover items, batching any root-owned items into a single `pkexec` call.
 ///
 /// Waits for running installs, then skips every item that has come to belong to an app since it
 /// was found: a scan can see the files of an install that is not in the database yet.
 pub fn remove_leftovers(paths: &AppPaths, db: &Database, items: &[LeftoverItem]) -> Result<usize> {
+    remove_leftovers_detailed(paths, db, items).map(|outcome| outcome.removed.len())
+}
+
+/// Like [`remove_leftovers`], returning separate lists of removed, skipped (in-use), and failed
+/// paths so callers can distinguish skipped items from real failures.
+pub fn remove_leftovers_detailed(
+    paths: &AppPaths,
+    db: &Database,
+    items: &[LeftoverItem],
+) -> Result<LeftoverRemovalOutcome> {
     let lock = OperationLock::acquire(paths)?;
     remove_abandoned_staging(paths, &lock);
     let mut in_use = HashSet::new();
@@ -334,37 +381,55 @@ pub fn remove_leftovers(paths: &AppPaths, db: &Database, items: &[LeftoverItem])
         in_use.extend(app.desktop_file.as_deref().map(normalize_path));
         in_use.insert(normalize_path(&paths.sandbox_home(&app.slug)));
     }
-    let mut removed = 0usize;
+    let mut outcome = LeftoverRemovalOutcome::default();
     let mut root_paths = Vec::new();
 
     for item in items {
         if in_use.contains(&normalize_path(&item.path)) {
             warn!("Keeping {}: it is in use again", item.path.display());
+            outcome.skipped_in_use.push(item.path.clone());
             continue;
         }
         if item.requires_root {
             root_paths.push(item.path.clone());
             continue;
         }
+        if item.path.symlink_metadata().is_err() {
+            continue;
+        }
         if item.kind == LeftoverKind::OrphanDesktopFile {
-            if remove_user_desktop_entry(&item.path).is_ok() {
-                removed += 1;
+            match remove_user_desktop_entry(&item.path) {
+                Ok(()) => outcome.removed.push(item.path.clone()),
+                Err(e) => {
+                    warn!("Failed to remove {}: {e}", item.path.display());
+                    outcome.failed.push(item.path.clone());
+                }
             }
-        } else if item.path.symlink_metadata().is_ok() {
+        } else {
             match remove_any(&item.path) {
-                Ok(()) => removed += 1,
-                Err(e) => warn!("Failed to remove {}: {e}", item.path.display()),
+                Ok(()) => outcome.removed.push(item.path.clone()),
+                Err(e) => {
+                    warn!("Failed to remove {}: {e}", item.path.display());
+                    outcome.failed.push(item.path.clone());
+                }
             }
         }
     }
 
     if !root_paths.is_empty() {
-        let count = root_paths.len();
-        run_privileged_plan(&PrivilegedPlan::RemoveOrphanFiles { paths: root_paths })?;
-        removed += count;
+        run_privileged_plan(&PrivilegedPlan::RemoveOrphanFiles {
+            paths: root_paths.clone(),
+        })?;
+        for path in root_paths {
+            if path.symlink_metadata().is_err() {
+                outcome.removed.push(path);
+            } else {
+                outcome.failed.push(path);
+            }
+        }
     }
 
-    Ok(removed)
+    Ok(outcome)
 }
 
 /// Total size of a file or directory tree. Symlinks inside a tree are not followed.

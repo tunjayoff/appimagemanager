@@ -2,15 +2,20 @@
 //! scripts of the same name.
 
 use crate::error::{AimError, Result};
+use crate::integration::desktop::manager_binary_path;
 use crate::paths::{AppPaths, SYSTEM_APPS_DIR, SYSTEM_APPS_DIR_V1, normalize_path};
 use crate::shell::single_quote;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+use tracing::warn;
 
 /// Comment that identifies the wrapper scripts we generate.
 pub const WRAPPER_MARKER: &str = "# Managed by AppImage Manager";
+
+/// Standard system binary directories checked to prevent shadowing system commands.
+pub const SYSTEM_COMMAND_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 /// System-wide directories that only AppImage Manager installs into.
 #[must_use]
@@ -133,6 +138,127 @@ pub fn build_wrapper_script(app_name: &str, install_dir: &Path, rel_exec: &Path)
     )
 }
 
+/// Builds a wrapper script that launches an app through `appimagemanager run`, so terminal
+/// invocations honour the app's Bubblewrap sandbox configuration.
+#[must_use]
+pub fn build_sandbox_wrapper_script(app_name: &str, slug: &str) -> String {
+    let safe_name = app_name.replace(['\r', '\n'], " ");
+    let manager = single_quote(&manager_binary_path().to_string_lossy());
+    let safe_slug = single_quote(slug);
+    format!(
+        "#!/bin/sh\n\
+         {WRAPPER_MARKER} ({safe_name})\n\
+         exec {manager} run {safe_slug} -- \"$@\"\n"
+    )
+}
+
+/// Returns all `PATH` directories plus [`SYSTEM_COMMAND_DIRS`] (deduplicated).
+#[must_use]
+pub fn command_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for sys_dir in SYSTEM_COMMAND_DIRS {
+        let p = PathBuf::from(sys_dir);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+/// Returns the path of an existing unmanaged executable named `command_name` in `search_dirs`
+/// outside `target_bin_dir`, if installing `command_name` into `target_bin_dir` would shadow it.
+#[must_use]
+pub fn shadowed_command_path(
+    command_name: &str,
+    target_bin_dir: &Path,
+    search_dirs: &[PathBuf],
+    managed_roots: &[PathBuf],
+    known_targets: &[&Path],
+) -> Option<PathBuf> {
+    let target_norm = normalize_path(target_bin_dir);
+    for dir in search_dirs {
+        if normalize_path(dir) == target_norm {
+            continue;
+        }
+        let candidate = dir.join(command_name);
+        if is_executable_file(&candidate)
+            && !is_managed_bin_entry(&candidate, managed_roots, known_targets)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Chooses the launcher command name inside `target_bin_dir`, appending `-appimage` when `slug`
+/// would shadow an existing unmanaged command in `PATH` or standard system binary directories.
+#[must_use]
+pub fn resolve_bin_command_name(
+    slug: &str,
+    target_bin_dir: &Path,
+    managed_roots: &[PathBuf],
+    known_targets: &[&Path],
+) -> String {
+    let search_dirs = command_search_dirs();
+    resolve_bin_command_name_in(
+        slug,
+        target_bin_dir,
+        &search_dirs,
+        managed_roots,
+        known_targets,
+    )
+}
+
+/// Testable variant of [`resolve_bin_command_name`] taking explicit `search_dirs`.
+#[must_use]
+pub fn resolve_bin_command_name_in(
+    slug: &str,
+    target_bin_dir: &Path,
+    search_dirs: &[PathBuf],
+    managed_roots: &[PathBuf],
+    known_targets: &[&Path],
+) -> String {
+    let Some(shadowed) = shadowed_command_path(
+        slug,
+        target_bin_dir,
+        search_dirs,
+        managed_roots,
+        known_targets,
+    ) else {
+        return slug.to_owned();
+    };
+    let mut candidate = format!("{slug}-appimage");
+    let mut suffix = 2u32;
+    while shadowed_command_path(
+        &candidate,
+        target_bin_dir,
+        search_dirs,
+        managed_roots,
+        known_targets,
+    )
+    .is_some()
+    {
+        candidate = format!("{slug}-appimage-{suffix}");
+        suffix = suffix.saturating_add(1);
+    }
+    warn!(
+        "Command '{slug}' would shadow '{}'; installing launcher as '{candidate}' instead",
+        shadowed.display()
+    );
+    candidate
+}
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
 fn has_wrapper_marker(path: &Path) -> bool {
     let mut head = Vec::new();
     File::open(path)
@@ -179,5 +305,57 @@ mod tests {
         assert!(!script.contains("cd "));
         assert!(script.contains("export APPDIR='/a b/it'\\''s'\n"));
         assert!(script.contains("exec \"$APPDIR/AppRun\" \"$@\"\n"));
+    }
+
+    #[test]
+    fn sandbox_wrapper_delegates_to_manager_run() {
+        let script = build_sandbox_wrapper_script("Demo App", "demo-app");
+        assert!(script.contains(WRAPPER_MARKER));
+        assert!(script.contains(" run 'demo-app' -- \"$@\"\n"));
+    }
+
+    #[test]
+    fn command_shadowing_adds_appimage_suffix_and_ignores_target_and_managed_entries() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let target_bin = tmp.path().join("local/bin");
+        let sys_bin = tmp.path().join("usr/bin");
+        let other_bin = tmp.path().join("usr/local/bin");
+        for dir in [&target_bin, &sys_bin, &other_bin] {
+            assert!(fs::create_dir_all(dir).is_ok());
+        }
+
+        let make_exec = |path: &Path, body: &str| {
+            assert!(fs::write(path, body).is_ok());
+            assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o755)).is_ok());
+        };
+        make_exec(&sys_bin.join("sudo"), "#!/bin/sh\n");
+        make_exec(&target_bin.join("demo"), "#!/bin/sh\n");
+        let managed = build_wrapper_script(
+            "Demo",
+            Path::new("/opt/appimage-manager/demo"),
+            Path::new("AppRun"),
+        );
+        make_exec(&other_bin.join("migrating"), &managed);
+
+        let search_dirs = vec![target_bin.clone(), other_bin, sys_bin.clone()];
+        let roots = vec![PathBuf::from("/opt/appimage-manager")];
+
+        assert_eq!(
+            resolve_bin_command_name_in("sudo", &target_bin, &search_dirs, &roots, &[]),
+            "sudo-appimage"
+        );
+        make_exec(&sys_bin.join("sudo-appimage"), "#!/bin/sh\n");
+        assert_eq!(
+            resolve_bin_command_name_in("sudo", &target_bin, &search_dirs, &roots, &[]),
+            "sudo-appimage-2"
+        );
+        assert_eq!(
+            resolve_bin_command_name_in("demo", &target_bin, &search_dirs, &roots, &[]),
+            "demo"
+        );
+        assert_eq!(
+            resolve_bin_command_name_in("migrating", &target_bin, &search_dirs, &roots, &[]),
+            "migrating"
+        );
     }
 }

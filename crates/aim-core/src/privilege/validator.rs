@@ -1,6 +1,8 @@
 use crate::error::{AimError, Result};
+use crate::integration::bin_entry::{SYSTEM_COMMAND_DIRS, is_executable_file};
 use crate::paths::{
     SYSTEM_APPS_DIR, SYSTEM_APPS_DIR_V1, SYSTEM_BIN_DIR, SYSTEM_DESKTOP_DIR, SYSTEM_HICOLOR_DIR,
+    normalize_path,
 };
 use crate::privilege::manifest::PrivilegedPlan;
 use std::fs::{self, File, OpenOptions};
@@ -59,6 +61,8 @@ pub struct PrivilegeRoots {
     pub system_desktop_dir: PathBuf,
     pub system_desktop_dir_v1: PathBuf,
     pub system_hicolor_dir: PathBuf,
+    /// System binary directories whose commands must never be shadowed by `bin_target`.
+    pub system_command_dirs: Vec<PathBuf>,
     /// When set (e.g. from `PKEXEC_UID`), every source file and directory read by the helper
     /// must be owned by this UID.
     pub expected_source_uid: Option<u32>,
@@ -78,6 +82,7 @@ impl PrivilegeRoots {
             system_desktop_dir: PathBuf::from(SYSTEM_DESKTOP_DIR),
             system_desktop_dir_v1: PathBuf::from(SYSTEM_DESKTOP_DIR_V1),
             system_hicolor_dir: PathBuf::from(SYSTEM_HICOLOR_DIR),
+            system_command_dirs: SYSTEM_COMMAND_DIRS.iter().map(PathBuf::from).collect(),
             expected_source_uid: None,
             refresh_caches: true,
         }
@@ -136,6 +141,7 @@ pub fn validate_plan_with_roots(plan: &PrivilegedPlan, roots: &PrivilegeRoots) -
 
             ensure_direct_child(bin_target, &roots.system_bin_dir)?;
             ensure_canonical_parent_within(bin_target, &roots.system_bin_dir)?;
+            ensure_bin_does_not_shadow_system_command(bin_target, roots)?;
 
             ensure_direct_child(desktop_target, &roots.system_desktop_dir)?;
             ensure_managed_desktop_name(desktop_target, false)?;
@@ -315,6 +321,33 @@ pub(crate) fn ensure_canonical_parent_within(target: &Path, allowed_root: &Path)
                 "target '{}' resolves outside allowed root '{}'",
                 target.display(),
                 allowed_root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_bin_does_not_shadow_system_command(
+    bin_target: &Path,
+    roots: &PrivilegeRoots,
+) -> Result<()> {
+    let Some(name) = bin_target.file_name() else {
+        return Err(AimError::PrivilegeValidation(format!(
+            "bin target has no filename: {}",
+            bin_target.display()
+        )));
+    };
+    let target_dir_norm = normalize_path(&roots.system_bin_dir);
+    for dir in &roots.system_command_dirs {
+        if normalize_path(dir) == target_dir_norm {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Err(AimError::PrivilegeValidation(format!(
+                "bin target '{}' would shadow system command '{}'",
+                bin_target.display(),
+                candidate.display()
             )));
         }
     }
@@ -590,5 +623,66 @@ mod tests {
                 "opening FIFO source blocked"
             );
         }
+    }
+
+    #[test]
+    fn validator_rejects_bin_target_shadowing_system_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let root = tmp.path();
+        let sys_bin = root.join("usr/bin");
+        assert!(fs::create_dir_all(&sys_bin).is_ok());
+        let sudo = sys_bin.join("sudo");
+        assert!(fs::write(&sudo, "#!/bin/sh\n").is_ok());
+        assert!(fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).is_ok());
+
+        let staging = root.join("staging");
+        assert!(fs::create_dir_all(&staging).is_ok());
+        let wrapper = root.join("wrapper.sh");
+        let desktop = root.join("app.desktop");
+        assert!(fs::write(&wrapper, "#!/bin/sh\n").is_ok());
+        assert!(fs::write(&desktop, "[Desktop Entry]\n").is_ok());
+
+        let roots = PrivilegeRoots {
+            system_apps_dir: root.join("opt/appimage-manager"),
+            system_apps_dir_v1: root.join("opt/appimage-manager-apps"),
+            system_bin_dir: root.join("usr/local/bin"),
+            system_desktop_dir: root.join("usr/local/share/applications"),
+            system_desktop_dir_v1: root.join("usr/share/applications"),
+            system_hicolor_dir: root.join("usr/share/icons/hicolor"),
+            system_command_dirs: vec![sys_bin],
+            expected_source_uid: None,
+            refresh_caches: false,
+        };
+
+        let shadowing = PrivilegedPlan::InstallSystem {
+            staging_dir: staging.clone(),
+            install_dir: roots.system_apps_dir.join("sudo"),
+            wrapper_source: wrapper.clone(),
+            bin_target: roots.system_bin_dir.join("sudo"),
+            desktop_source: desktop.clone(),
+            desktop_target: roots
+                .system_desktop_dir
+                .join("appimagemanager-sudo.desktop"),
+            icons: Vec::new(),
+        };
+        assert!(matches!(
+            validate_plan_with_roots(&shadowing, &roots),
+            Err(AimError::PrivilegeValidation(_))
+        ));
+
+        let safe = PrivilegedPlan::InstallSystem {
+            staging_dir: staging,
+            install_dir: roots.system_apps_dir.join("sudo"),
+            wrapper_source: wrapper,
+            bin_target: roots.system_bin_dir.join("sudo-appimage"),
+            desktop_source: desktop,
+            desktop_target: roots
+                .system_desktop_dir
+                .join("appimagemanager-sudo.desktop"),
+            icons: Vec::new(),
+        };
+        assert!(validate_plan_with_roots(&safe, &roots).is_ok());
     }
 }

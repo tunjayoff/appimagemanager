@@ -3,7 +3,7 @@ use crate::error::Result;
 use crate::model::{
     AppRecord, DefaultInstallMode, InstallMode, LaunchProfile, Settings, ThemePreference,
 };
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, normalize_path};
 use crate::storage::db::Database;
 use crate::storage::lock::OperationLock;
 use crate::storage::settings::save_settings;
@@ -62,12 +62,22 @@ pub fn migrate_v1_if_present(paths: &AppPaths, db: &Database) -> Result<usize> {
             Ok(raw) => match serde_json::from_str::<V1Database>(&raw) {
                 Ok(v1_db) => {
                     for entry in v1_db.installed_apps {
-                        if let Some(record) = convert_v1_entry(entry, paths)
-                            && db.get_by_slug(&record.slug)?.is_none()
-                        {
-                            db.upsert_app(&record)?;
-                            imported_apps += 1;
+                        let Some(mut record) = convert_v1_entry(entry, paths) else {
+                            continue;
+                        };
+                        if db.get_by_id(record.id)?.is_some() {
+                            continue;
                         }
+                        if db.get_by_slug(&record.slug)?.is_some() {
+                            let unique = unique_slug_for_db(&record.slug, db)?;
+                            warn!(
+                                "v1 slug '{}' collided with an existing record; importing '{}' as '{unique}'",
+                                record.slug, record.name
+                            );
+                            record.slug = unique;
+                        }
+                        db.upsert_app(&record)?;
+                        imported_apps += 1;
                     }
                     let backup = paths.v1_installed_json.with_extension("json.v1.bak");
                     if let Err(e) = std::fs::rename(&paths.v1_installed_json, &backup) {
@@ -80,43 +90,85 @@ pub fn migrate_v1_if_present(paths: &AppPaths, db: &Database) -> Result<usize> {
                     }
                 }
                 Err(e) => {
-                    warn!("Skipping malformed v1 installed.json: {e}");
+                    warn!("Quarantining malformed v1 installed.json: {e}");
+                    let corrupt = paths.v1_installed_json.with_extension("json.v1.corrupt");
+                    if let Err(rename_err) = std::fs::rename(&paths.v1_installed_json, &corrupt) {
+                        warn!("Could not quarantine malformed v1 installed.json: {rename_err}");
+                    }
                 }
             },
             Err(e) => warn!("Could not read v1 installed.json: {e}"),
         }
     }
 
-    if paths.v1_settings_json.is_file()
-        && !paths.settings_file.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&paths.v1_settings_json)
-        && let Ok(v1_set) = serde_json::from_str::<V1Settings>(&raw)
-    {
-        let mut settings = Settings::default();
-        if let Some(lang) = v1_set.language {
-            settings.language = lang;
-        }
-        if let Some(dark) = v1_set.dark_mode {
-            settings.theme = if dark {
-                ThemePreference::Dark
+    if paths.v1_settings_json.is_file() {
+        if paths.settings_file.is_file() {
+            let backup = paths.v1_settings_json.with_extension("json.v1.bak");
+            if let Err(e) = std::fs::rename(&paths.v1_settings_json, &backup) {
+                warn!("Could not back up superseded v1 settings.json: {e}");
             } else {
-                ThemePreference::Light
-            };
+                info!(
+                    "v2 settings.toml already exists; backed up v1 settings.json to {}",
+                    backup.display()
+                );
+            }
+        } else if let Ok(raw) = std::fs::read_to_string(&paths.v1_settings_json) {
+            match serde_json::from_str::<V1Settings>(&raw) {
+                Ok(v1_set) => {
+                    let mut settings = Settings::default();
+                    if let Some(lang) = v1_set.language {
+                        settings.language = lang;
+                    }
+                    if let Some(dark) = v1_set.dark_mode {
+                        settings.theme = if dark {
+                            ThemePreference::Dark
+                        } else {
+                            ThemePreference::Light
+                        };
+                    }
+                    if let Some(mode) = v1_set.default_install_mode.as_deref() {
+                        settings.default_install_mode = match mode {
+                            "system" => DefaultInstallMode::ExtractSystem,
+                            "user" => DefaultInstallMode::ExtractUser,
+                            _ => DefaultInstallMode::Library,
+                        };
+                    }
+                    save_settings(&paths.settings_file, &settings)?;
+                    let backup = paths.v1_settings_json.with_extension("json.v1.bak");
+                    let _ = std::fs::rename(&paths.v1_settings_json, backup);
+                    info!("Migrated v1 settings.json to settings.toml");
+                }
+                Err(e) => {
+                    warn!("Quarantining malformed v1 settings.json: {e}");
+                    let corrupt = paths.v1_settings_json.with_extension("json.v1.corrupt");
+                    let _ = std::fs::rename(&paths.v1_settings_json, corrupt);
+                }
+            }
         }
-        if let Some(mode) = v1_set.default_install_mode.as_deref() {
-            settings.default_install_mode = match mode {
-                "system" => DefaultInstallMode::ExtractSystem,
-                "user" => DefaultInstallMode::ExtractUser,
-                _ => DefaultInstallMode::Library,
-            };
-        }
-        save_settings(&paths.settings_file, &settings)?;
-        let backup = paths.v1_settings_json.with_extension("json.v1.bak");
-        let _ = std::fs::rename(&paths.v1_settings_json, backup);
-        info!("Migrated v1 settings.json to settings.toml");
     }
 
     Ok(imported_apps)
+}
+
+fn unique_slug_for_db(base: &str, db: &Database) -> Result<String> {
+    const MAX_LEN: usize = 80;
+    for n in 2u32.. {
+        let suffix = format!("-{n}");
+        let max_prefix = MAX_LEN.saturating_sub(suffix.len());
+        let prefix = base
+            .get(..base.len().min(max_prefix))
+            .unwrap_or(base)
+            .trim_end_matches('-');
+        let candidate = format!("{prefix}{suffix}");
+        if db.get_by_slug(&candidate)?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{base}-migrated"))
+}
+
+fn is_inside_dir(path: &Path, dir: &Path) -> bool {
+    path.starts_with(dir) || normalize_path(path).starts_with(normalize_path(dir))
 }
 
 /// v1 stored `datetime.now().isoformat()`: local time without an offset.
@@ -181,7 +233,13 @@ fn convert_v1_entry(entry: V1AppEntry, paths: &AppPaths) -> Option<AppRecord> {
     {
         InstallMode::ExtractSystem
     } else if entry.management_type.as_deref() == Some("registered") {
-        InstallMode::Library
+        if is_inside_dir(&install_path, &paths.v1_legacy_library_dir)
+            || is_inside_dir(&install_path, &paths.library_dir)
+        {
+            InstallMode::Library
+        } else {
+            InstallMode::RegisterInPlace
+        }
     } else if entry.install_mode.as_deref() == Some("custom") {
         let dir = install_path.parent().unwrap_or(&install_path).to_path_buf();
         InstallMode::Custom { dir }
@@ -238,6 +296,7 @@ fn convert_v1_entry(entry: V1AppEntry, paths: &AppPaths) -> Option<AppRecord> {
         // Lost: v1 dropped the flags and did not record the original command.
         exec_args: Vec::new(),
         exec_env: BTreeMap::new(),
+        recommended_qt_xcb: false,
         launch_profile: LaunchProfile::default(),
         installed_at,
         updated_at: installed_at,

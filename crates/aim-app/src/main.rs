@@ -1,11 +1,12 @@
 use aim_core::appimage::inspect_appimage;
-use aim_core::integration::launcher::launch_app;
+use aim_core::integration::launcher::launch_app_with_env;
 use aim_core::model::{
     APP_VERSION, AppRecord, InstallMode, LeftoverItem, LeftoverKind, UpdateStatus,
 };
 use aim_core::ops::{
-    InstallOptions, check_app_health, check_app_update, download_update_asset, install_appimage,
-    remove_leftovers, remove_stale_downloads, scan_maintenance, uninstall_app,
+    InstallOptions, PurgeMode, check_app_health, check_app_update, download_update_asset,
+    find_user_data_leftovers, install_appimage, remove_leftovers_detailed, remove_stale_downloads,
+    scan_maintenance, uninstall_app_with_purge,
 };
 use aim_core::privilege::execute_manifest_as_root;
 use aim_core::{
@@ -92,6 +93,9 @@ enum Commands {
     Run {
         /// Slug, name, or UUID of the managed app.
         app: String,
+        /// Extra environment variables (KEY=VALUE) passed safely inside the sandbox.
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
         /// Extra arguments passed through to the application.
         #[arg(last = true)]
         args: Vec<String>,
@@ -103,6 +107,9 @@ enum Commands {
         /// Also remove matching user configuration/cache directories.
         #[arg(long)]
         purge_data: bool,
+        /// Confirm destructive operations (such as purging guessed XDG directories) without prompting.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Check for and optionally apply updates via GitHub Releases / embedded .upd_info.
     Update {
@@ -129,6 +136,9 @@ enum Commands {
         /// With --clean, also remove system-wide items, which may belong to another user.
         #[arg(long, requires = "clean")]
         include_system: bool,
+        /// Confirm cleaning even when the database has no registered applications.
+        #[arg(short = 'y', long, requires = "clean")]
+        yes: bool,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -315,10 +325,18 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
                 show_app_info(&find_app(&db, &target)?, json)?;
             }
         }
-        Commands::Run { app, args } => launch_app(&find_app(&db, &app)?, &paths, &args)?,
-        Commands::Remove { app, purge_data } => {
+        Commands::Run { app, env, args } => {
+            let extra_env = parse_cli_env_vars(&env)?;
+            launch_app_with_env(&find_app(&db, &app)?, &paths, &args, &extra_env)?;
+        }
+        Commands::Remove {
+            app,
+            purge_data,
+            yes,
+        } => {
             let record = find_app(&db, &app)?;
-            let res = uninstall_app(&paths, &db, &record, purge_data)?;
+            let purge_mode = resolve_purge_mode(&paths, &record, purge_data, yes)?;
+            let res = uninstall_app_with_purge(&paths, &db, &record, purge_mode)?;
             outln!("Removed '{}'", record.name);
             for path in res.removed_user_data {
                 outln!("Purged {}", path.display());
@@ -341,6 +359,7 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
             clean,
             include_unmarked,
             include_system,
+            yes,
             json,
         } => {
             let items = scan_maintenance(&paths, &db)?;
@@ -355,19 +374,41 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
             if !json {
                 print_leftovers(&items)?;
             }
-            let cleanup = clean_leftovers(&paths, &db, items, include_unmarked, include_system)?;
+            let cleanup = clean_leftovers(
+                &paths,
+                &db,
+                items,
+                CleanOptions {
+                    include_unmarked,
+                    include_system,
+                    yes,
+                    json,
+                },
+            )?;
             if json {
                 print_json(&cleanup)?;
             } else if !cleanup.found.is_empty() {
                 outln!("Removed {} item(s).", cleanup.removed_count);
+                if cleanup.skipped_in_use_count > 0 {
+                    outln!(
+                        "Skipped {} item(s) currently in use.",
+                        cleanup.skipped_in_use_count
+                    );
+                }
                 if cleanup.skipped_count > 0 {
                     outln!(
                         "Kept {} item(s) of uncertain origin or with app data. See --include-unmarked and --include-system.",
                         cleanup.skipped_count
                     );
                 }
+                if cleanup.failed_count > 0 {
+                    print_error(format_args!(
+                        "Failed to remove {} item(s).",
+                        cleanup.failed_count
+                    ));
+                }
             }
-            return Ok(exit_code(cleanup.failed()));
+            return Ok(exit_code(cleanup.failed_count));
         }
         Commands::Diagnostics { json } => {
             let diag = collect_diagnostics();
@@ -390,6 +431,73 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
 fn find_app(db: &Database, query: &str) -> Result<AppRecord> {
     db.find_by_query(query)?
         .ok_or_else(|| AimError::NotFound(query.to_owned()))
+}
+
+fn parse_cli_env_vars(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(AimError::Operation(format!(
+                "invalid --env value '{entry}': expected KEY=VALUE"
+            )));
+        };
+        parsed.push((key.to_owned(), value.to_owned()));
+    }
+    Ok(parsed)
+}
+
+fn confirm_prompt(question: &str) -> Result<bool> {
+    let mut stderr = io::stderr().lock();
+    write!(stderr, "{question} [y/N]: ")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn resolve_purge_mode(
+    paths: &AppPaths,
+    record: &AppRecord,
+    purge_data: bool,
+    yes: bool,
+) -> Result<PurgeMode> {
+    if !purge_data {
+        return Ok(PurgeMode::None);
+    }
+    let sandbox_home = paths.sandbox_home(&record.slug);
+    let xdg_candidates: Vec<PathBuf> = find_user_data_leftovers(paths, &record.name, &record.slug)
+        .into_iter()
+        .map(|item| item.path)
+        .filter(|path| *path != sandbox_home)
+        .collect();
+    if xdg_candidates.is_empty() || yes {
+        return Ok(PurgeMode::AllUserData);
+    }
+    if io::stdin().is_terminal() {
+        print_error(format_args!(
+            "The following XDG user data directories matched '{}' by name:",
+            record.name
+        ));
+        for path in &xdg_candidates {
+            print_error(format_args!("  {}", path.display()));
+        }
+        if confirm_prompt("Remove these user data directories as well?")? {
+            Ok(PurgeMode::AllUserData)
+        } else {
+            Ok(PurgeMode::SandboxOnly)
+        }
+    } else {
+        print_error(format_args!(
+            "Skipping name-matched XDG data directories in non-interactive mode (pass --yes to purge them):"
+        ));
+        for path in &xdg_candidates {
+            print_error(format_args!("  {}", path.display()));
+        }
+        Ok(PurgeMode::SandboxOnly)
+    }
 }
 
 fn resolve_install_mode(mode: CliInstallMode, dir: Option<PathBuf>) -> Result<InstallMode> {
@@ -668,18 +776,22 @@ fn print_leftovers(items: &[LeftoverItem]) -> Result<()> {
 #[derive(Debug, Serialize)]
 struct CleanupReport {
     found: Vec<LeftoverItem>,
+    removed: Vec<PathBuf>,
+    skipped_in_use: Vec<PathBuf>,
+    failed: Vec<PathBuf>,
     removed_count: usize,
     /// Items that need an explicit `--include-…` option.
     skipped_count: usize,
+    skipped_in_use_count: usize,
+    failed_count: usize,
 }
 
-impl CleanupReport {
-    /// Items that were selected but could not be removed.
-    fn failed(&self) -> usize {
-        self.found
-            .len()
-            .saturating_sub(self.removed_count + self.skipped_count)
-    }
+#[derive(Debug, Clone, Copy)]
+struct CleanOptions {
+    include_unmarked: bool,
+    include_system: bool,
+    yes: bool,
+    json: bool,
 }
 
 /// Removes the certain leftovers, plus the uncertain ones that the user opted into.
@@ -687,8 +799,7 @@ fn clean_leftovers(
     paths: &AppPaths,
     db: &Database,
     found: Vec<LeftoverItem>,
-    include_unmarked: bool,
-    include_system: bool,
+    opts: CleanOptions,
 ) -> Result<CleanupReport> {
     let selected: Vec<LeftoverItem> = found
         .iter()
@@ -697,18 +808,43 @@ fn clean_leftovers(
                 item.kind,
                 LeftoverKind::MarkedInstallDir | LeftoverKind::OrphanDesktopFile
             );
-            (known_origin || include_unmarked) && (!item.may_belong_to_other_user || include_system)
+            (known_origin || opts.include_unmarked)
+                && (!item.may_belong_to_other_user || opts.include_system)
         })
         .cloned()
         .collect();
-    let removed_count = if selected.is_empty() {
-        0
+
+    if !selected.is_empty() && !opts.yes && db.list_apps()?.is_empty() {
+        if !opts.json && io::stdin().is_terminal() {
+            print_error(format_args!(
+                "Warning: the database has no registered apps. Cleaning would delete {} detected item(s).",
+                selected.len()
+            ));
+            if !confirm_prompt("Continue cleaning anyway?")? {
+                return Err(AimError::Operation(
+                    "cleaning cancelled because the database has no registered apps".into(),
+                ));
+            }
+        } else {
+            return Err(AimError::Operation(
+                "database has no registered apps; refusing to clean without --yes to prevent accidental data loss".into(),
+            ));
+        }
+    }
+
+    let outcome = if selected.is_empty() {
+        aim_core::ops::LeftoverRemovalOutcome::default()
     } else {
-        remove_leftovers(paths, db, &selected)?
+        remove_leftovers_detailed(paths, db, &selected)?
     };
     Ok(CleanupReport {
-        removed_count,
+        removed_count: outcome.removed.len(),
         skipped_count: found.len() - selected.len(),
+        skipped_in_use_count: outcome.skipped_in_use.len(),
+        failed_count: outcome.failed.len(),
+        removed: outcome.removed,
+        skipped_in_use: outcome.skipped_in_use,
+        failed: outcome.failed,
         found,
     })
 }

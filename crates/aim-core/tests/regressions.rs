@@ -1,13 +1,14 @@
 //! Regression tests for the v2.0 QA report. The IDs in the comments refer to that report.
 
 use aim_core::appimage::{extract_squashfs_to, inspect_appimage};
-use aim_core::integration::bin_entry::build_wrapper_script;
+use aim_core::integration::bin_entry::{WRAPPER_MARKER, build_wrapper_script};
 use aim_core::integration::desktop::{manager_exec_command, update_desktop_exec_in_place};
-use aim_core::integration::launcher::{build_launch_plan, launch_app};
+use aim_core::integration::launcher::{build_launch_plan, launch_app, launch_app_with_env};
 use aim_core::model::{AppRecord, IconFormat, InstallMode, LeftoverKind, Settings};
 use aim_core::ops::{
     InstallOptions, InstallResult, check_app_health, disk_usage, find_user_data_leftovers,
-    install_appimage, remove_leftovers, remove_stale_downloads, scan_maintenance, uninstall_app,
+    install_appimage, remove_leftovers, remove_leftovers_detailed, remove_stale_downloads,
+    save_launch_profile, scan_maintenance, uninstall_app,
 };
 use aim_core::privilege::{PrivilegeRoots, PrivilegedPlan, execute_manifest_with_roots};
 use aim_core::{AimError, AppPaths, Database, Result, migrate_v1_if_present};
@@ -206,7 +207,7 @@ fn c3_updating_a_registered_app_replaces_the_file_in_place() {
     assert_eq!(after.version, "2");
     assert_eq!(after.install_path, before.install_path);
     assert_eq!(ok(fs::read(&registered)), new_bytes);
-    assert_eq!(mode_of(&registered) & 0o111, 0o111);
+    assert_eq!(mode_of(&registered), 0o700);
     let link = after.bin_symlink.clone().unwrap_or_default();
     assert_eq!(ok(fs::canonicalize(link)), after.install_path);
     // No staging directory is left next to the user's file.
@@ -815,7 +816,16 @@ fn n2_upstream_flags_and_environment_reach_the_app_exactly_once() {
     );
     if bwrap_works() {
         let plan = ok(build_launch_plan(&app, &env.paths, &["x".to_owned()]));
-        assert_eq!(plan.env.get("FOO").map(String::as_str), Some("mine"));
+        assert!(
+            plan.env.is_empty(),
+            "bwrap env must be empty: {:?}",
+            plan.env
+        );
+        assert!(
+            plan.args
+                .windows(3)
+                .any(|w| w == ["--setenv", "FOO", "mine"])
+        );
         let count = |flag: &str| plan.args.iter().filter(|arg| *arg == flag).count();
         assert_eq!((count("--no-sandbox"), count("--class=foo")), (1, 1));
         assert!(plan.args.ends_with(&[
@@ -1217,6 +1227,12 @@ fn test_privilege_roots(base: &Path, expected_uid: Option<u32>) -> PrivilegeRoot
         system_desktop_dir: base.join("usr/local/share/applications"),
         system_desktop_dir_v1: base.join("usr/share/applications"),
         system_hicolor_dir: base.join("usr/share/icons/hicolor"),
+        system_command_dirs: vec![
+            base.join("usr/bin"),
+            base.join("bin"),
+            base.join("usr/sbin"),
+            base.join("sbin"),
+        ],
         expected_source_uid: expected_uid,
         refresh_caches: false,
     }
@@ -1995,4 +2011,362 @@ fn p1_1_duplicate_archive_entries_are_rejected() {
         }
         other => panic!("expected PathTraversal for duplicate entry, got {other:?}"),
     }
+}
+
+// --- Paket 2 (P2.1, P2.2, P2.3) --------------------------------------------------------------
+
+#[test]
+fn p2_1_sandbox_bin_wrapper_save_launch_profile_rollback_and_recommended_qt_xcb() {
+    let env = Env::new();
+    // Qt5 without Wayland plugin triggers qt5_needs_xcb_fallback -> recommended_qt_xcb = true.
+    let image = Fixture::new("QtDemo", "1")
+        .dir("usr", 0o755)
+        .dir("usr/lib", 0o755)
+        .file("usr/lib/libQt5Core.so.5", 0o644, "qt5")
+        .build(&env.path("qtdemo.AppImage"));
+    let mut opts = InstallOptions::new(InstallMode::Library);
+    opts.enable_default_sandbox = true;
+    let app = ok(env.install_with(&image, &opts)).record;
+
+    assert!(app.recommended_qt_xcb);
+    assert!(app.launch_profile.force_qt_xcb);
+    assert!(app.launch_profile.sandbox.enabled);
+
+    let bin = app.bin_symlink.clone().unwrap_or_default();
+    let desktop = app.desktop_file.clone().unwrap_or_default();
+    assert!(
+        bin.symlink_metadata().is_ok_and(|m| m.is_file()),
+        "sandboxed library app must use a wrapper script, not a direct symlink"
+    );
+    let wrapper_text = read(&bin);
+    assert!(wrapper_text.contains(WRAPPER_MARKER), "{wrapper_text}");
+    assert!(
+        wrapper_text.contains(" run 'qtdemo' -- \"$@\"\n"),
+        "{wrapper_text}"
+    );
+
+    // Disable sandbox via save_launch_profile -> bin becomes a symlink, desktop Exec updates.
+    let mut off_profile = app.launch_profile.clone();
+    off_profile.sandbox.enabled = false;
+    off_profile.extra_args = vec!["--safe".into()];
+    let saved = ok(save_launch_profile(
+        &env.paths,
+        &env.db,
+        app.id,
+        off_profile.clone(),
+        Some("owner/qtdemo".into()),
+    ));
+    assert_eq!(saved.custom_update_repo.as_deref(), Some("owner/qtdemo"));
+    assert!(saved.recommended_qt_xcb);
+    assert!(
+        bin.symlink_metadata().is_ok_and(|m| m.is_symlink()),
+        "disabling sandbox must restore direct symlink for Library mode"
+    );
+    assert_eq!(ok(fs::canonicalize(&bin)), app.install_path);
+    assert!(
+        exec_lines(&read(&desktop))
+            .first()
+            .is_some_and(|line| line.contains("--safe") && !line.contains(" run qtdemo "))
+    );
+
+    // Simulate a DB update failure via a SQLite trigger -> .desktop and bin_entry must roll back!
+    let conn = ok(rusqlite::Connection::open(&env.paths.database_file));
+    ok(conn.execute_batch(
+        "CREATE TRIGGER block_updates BEFORE UPDATE ON apps
+         BEGIN SELECT RAISE(ABORT, 'simulated db failure'); END;",
+    ));
+    let before_desktop = read(&desktop);
+    let mut on_profile = off_profile.clone();
+    on_profile.sandbox.enabled = true;
+    let err = save_launch_profile(
+        &env.paths,
+        &env.db,
+        app.id,
+        on_profile.clone(),
+        Some("owner/other".into()),
+    );
+    assert!(err.is_err(), "DB trigger must fail save_launch_profile");
+    assert!(
+        bin.symlink_metadata().is_ok_and(|m| m.is_symlink()),
+        "bin entry must be rolled back to symlink on DB error"
+    );
+    assert_eq!(read(&desktop), before_desktop);
+    ok(conn.execute_batch("DROP TRIGGER block_updates;"));
+    drop(conn);
+
+    // Now test Extracted mode toggling sandbox on -> sandbox wrapper, off -> APPDIR wrapper.
+    let extracted = ok(env.install(&image, InstallMode::ExtractUser));
+    let ext_bin = extracted.bin_symlink.clone().unwrap_or_default();
+    let mut ext_on = extracted.launch_profile.clone();
+    ext_on.sandbox.enabled = true;
+    ok(save_launch_profile(
+        &env.paths,
+        &env.db,
+        extracted.id,
+        ext_on,
+        None,
+    ));
+    assert!(read(&ext_bin).contains(" run 'qtdemo' -- \"$@\"\n"));
+
+    let mut ext_off = extracted.launch_profile.clone();
+    ext_off.sandbox.enabled = false;
+    ok(save_launch_profile(
+        &env.paths,
+        &env.db,
+        extracted.id,
+        ext_off,
+        None,
+    ));
+    assert!(read(&ext_bin).contains("export APPDIR="));
+}
+
+#[test]
+fn p2_1_bwrap_runs_with_extra_env_and_never_receives_ld_preload_in_host_env() {
+    if !bwrap_works() {
+        return;
+    }
+    let env = Env::new();
+    let out = env.path("sandbox-env.txt");
+    let mut app = env.script_app(
+        "senv",
+        &format!(
+            "#!/bin/sh\nprintf 'ACTION=%s\\n' \"$ACTION_FLAG\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\n",
+            out.display()
+        ),
+    );
+    app.exec_env
+        .insert("LD_PRELOAD".into(), "/nonexistent/outside-host.so".into());
+    app.launch_profile.sandbox.enabled = true;
+    app.launch_profile.sandbox.extra_rw_paths = vec![env.tmp.path().to_path_buf()];
+
+    let plan = ok(build_launch_plan(&app, &env.paths, &[]));
+    assert!(plan.env.is_empty());
+    assert!(
+        plan.args
+            .windows(3)
+            .any(|w| w == ["--setenv", "LD_PRELOAD", "/nonexistent/outside-host.so"])
+    );
+
+    ok(launch_app_with_env(
+        &app,
+        &env.paths,
+        &[],
+        &[("ACTION_FLAG".to_owned(), "via-flag".to_owned())],
+    ));
+    assert!(
+        wait_for(&out, Duration::from_secs(10)),
+        "sandboxed app did not produce output"
+    );
+    assert_eq!(read(&out), "ACTION=via-flag\n");
+}
+
+#[test]
+fn p2_2_app_named_after_system_command_does_not_shadow_it() {
+    let env = Env::new();
+    // `sh` is guaranteed by POSIX to exist in `/bin/sh` or `/usr/bin/sh`.
+    let image = Fixture::new("sh", "1").build(&env.path("sh.AppImage"));
+    let app = ok(env.install(&image, InstallMode::Library));
+
+    let bin = app.bin_symlink.clone().unwrap_or_default();
+    assert_eq!(
+        bin.file_name().and_then(|n| n.to_str()),
+        Some("sh-appimage")
+    );
+    assert!(!env.paths.user_bin_dir.join("sh").exists());
+    let desktop = app.desktop_file.clone().unwrap_or_default();
+    assert!(
+        exec_lines(&read(&desktop))
+            .first()
+            .is_some_and(|line| line.contains("sh-appimage"))
+    );
+}
+
+#[test]
+fn p2_3_v1_migration_classifies_registered_handles_slug_collisions_and_quarantines_corrupt() {
+    let env = Env::new();
+    let in_lib = env.paths.v1_legacy_library_dir.join("Stored.AppImage");
+    let external = env.path("Downloads/External.AppImage");
+    write(&in_lib, "lib");
+    write(&external, "ext");
+
+    let v1 = serde_json::json!({
+        "installed_apps": [
+            {
+                "name": "Stored App",
+                "management_type": "registered",
+                "install_path": in_lib,
+            },
+            {
+                "name": "External App",
+                "management_type": "registered",
+                "install_path": external,
+            },
+            {
+                "name": "Demo App",
+                "install_path": env.path("v1/demo-one"),
+            },
+            {
+                "name": "Demo-App",
+                "install_path": env.path("v1/demo-two"),
+            }
+        ]
+    });
+    write(&env.paths.v1_installed_json, &v1.to_string());
+    // Existing v2 settings.toml must stay intact while v1 settings.json is moved to .v1.bak.
+    write(&env.paths.settings_file, "language = \"tr\"\n");
+    write(&env.paths.v1_settings_json, r#"{"language":"en"}"#);
+
+    assert_eq!(ok(migrate_v1_if_present(&env.paths, &env.db)), 4);
+    assert!(!env.paths.v1_settings_json.exists());
+    assert!(
+        env.paths
+            .v1_settings_json
+            .with_extension("json.v1.bak")
+            .is_file()
+    );
+    assert_eq!(read(&env.paths.settings_file), "language = \"tr\"\n");
+
+    let stored = ok(env.db.get_by_slug("stored-app")).unwrap_or_else(|| panic!("stored missing"));
+    assert_eq!(stored.install_mode, InstallMode::Library);
+
+    let ext = ok(env.db.get_by_slug("external-app")).unwrap_or_else(|| panic!("external missing"));
+    assert_eq!(ext.install_mode, InstallMode::RegisterInPlace);
+
+    // Both colliding v1 entries must be imported under unique slugs.
+    assert!(ok(env.db.get_by_slug("demo-app")).is_some());
+    assert!(ok(env.db.get_by_slug("demo-app-2")).is_some());
+
+    // Malformed installed.json must be quarantined to .v1.corrupt so it is not re-parsed forever.
+    write(&env.paths.v1_installed_json, "{not valid json");
+    assert_eq!(ok(migrate_v1_if_present(&env.paths, &env.db)), 0);
+    assert!(!env.paths.v1_installed_json.exists());
+    assert!(
+        env.paths
+            .v1_installed_json
+            .with_extension("json.v1.corrupt")
+            .is_file()
+    );
+}
+
+#[test]
+fn p2_3_uninstaller_requires_aim_managed_and_preserves_state_on_refusal() {
+    let env = Env::new();
+    let custom_root = env.path("custom");
+    ok(fs::create_dir_all(&custom_root));
+    let image = Fixture::new("Notes", "1").build(&env.path("notes.AppImage"));
+    let app = ok(env.install(
+        &image,
+        InstallMode::Custom {
+            dir: custom_root.clone(),
+        },
+    ));
+
+    // Replace the extracted dir with an unmarked user directory containing important data.
+    ok(fs::remove_dir_all(&app.install_path));
+    let thesis = app.install_path.join("thesis.odt");
+    write(&thesis, "important work");
+
+    assert!(uninstall_app(&env.paths, &env.db, &app, false).is_err());
+    assert_eq!(read(&thesis), "important work");
+    // Because payload removal happens first, integration files and DB record must remain intact.
+    assert!(app.desktop_file.as_ref().is_some_and(|p| p.is_file()));
+    assert!(app.bin_symlink.as_ref().is_some_and(|p| p.exists()));
+    assert!(ok(env.db.get_by_id(app.id)).is_some());
+}
+
+#[test]
+fn p2_3_scanner_v1_library_non_auto_v1_dirs_expanded_xdg_and_detailed_cleanup() {
+    let env = Env::new();
+    let v1_lib_file = env.paths.v1_legacy_library_dir.join("Old.AppImage");
+    write(&v1_lib_file, "x");
+    let v1_app_dir = env.paths.v1_legacy_apps_dir.join("old-app");
+    write(&v1_app_dir.join(".aim_managed"), "v1");
+
+    let items: Vec<_> = ok(scan_maintenance(&env.paths, &env.db))
+        .into_iter()
+        .filter(|i| i.path.starts_with(env.tmp.path()))
+        .collect();
+    let lib_item = items
+        .iter()
+        .find(|i| i.path == v1_lib_file)
+        .unwrap_or_else(|| panic!("v1 library file not scanned: {items:?}"));
+    assert_eq!(lib_item.kind, LeftoverKind::UntrackedLibraryFile);
+    assert!(!lib_item.is_auto_cleanable());
+
+    let v1_dir_item = items
+        .iter()
+        .find(|i| i.path == v1_app_dir)
+        .unwrap_or_else(|| panic!("v1 app dir not scanned: {items:?}"));
+    assert_eq!(v1_dir_item.kind, LeftoverKind::UnmarkedInstallDir);
+    assert!(!v1_dir_item.is_auto_cleanable());
+
+    // Expanded SHARED_XDG_DIRS and standalone files in XDG roots must never be flagged.
+    let cfg = env.paths.config_dir.parent().unwrap_or(&env.paths.home_dir);
+    let data = env.paths.data_dir.parent().unwrap_or(&env.paths.home_dir);
+    write(&cfg.join("fish/config.fish"), "x");
+    write(&cfg.join("git/config"), "x");
+    write(&data.join("containers/storage"), "x");
+    write(&cfg.join("standalone"), "regular file");
+    write(&data.join("standalone/real_dir_file"), "dir");
+
+    assert!(find_user_data_leftovers(&env.paths, "Fish", "fish").is_empty());
+    assert!(find_user_data_leftovers(&env.paths, "Git", "git").is_empty());
+    assert!(find_user_data_leftovers(&env.paths, "Containers", "containers").is_empty());
+    let standalone_hits = find_user_data_leftovers(&env.paths, "Standalone", "standalone");
+    assert_eq!(standalone_hits.len(), 1);
+    assert_eq!(standalone_hits[0].path, data.join("standalone"));
+
+    // remove_leftovers_detailed distinguishes skipped_in_use from removed and ignores vanished desktops.
+    let image = Fixture::new("Live", "1").build(&env.path("live.AppImage"));
+    let live = ok(env.install(&image, InstallMode::Library));
+    let vanished_desktop = env
+        .paths
+        .user_desktop_dir
+        .join("appimagemanager-gone.desktop");
+    let real_orphan = env.paths.user_apps_dir.join("orphan-dir");
+    write(&real_orphan.join(".aim_managed"), "v2");
+
+    let batch = vec![
+        aim_core::model::LeftoverItem {
+            path: live.install_path.clone(),
+            label: "live".into(),
+            kind: LeftoverKind::UntrackedLibraryFile,
+            requires_root: false,
+            size_bytes: 0,
+            may_belong_to_other_user: false,
+        },
+        aim_core::model::LeftoverItem {
+            path: vanished_desktop,
+            label: "gone.desktop".into(),
+            kind: LeftoverKind::OrphanDesktopFile,
+            requires_root: false,
+            size_bytes: 0,
+            may_belong_to_other_user: false,
+        },
+        aim_core::model::LeftoverItem {
+            path: real_orphan.clone(),
+            label: "orphan-dir".into(),
+            kind: LeftoverKind::MarkedInstallDir,
+            requires_root: false,
+            size_bytes: 0,
+            may_belong_to_other_user: false,
+        },
+    ];
+    let outcome = ok(remove_leftovers_detailed(&env.paths, &env.db, &batch));
+    assert_eq!(outcome.removed, vec![real_orphan]);
+    assert_eq!(outcome.skipped_in_use, vec![live.install_path]);
+    assert!(outcome.failed.is_empty());
+}
+
+#[test]
+fn p2_3_register_mode_preserves_0600_privacy_with_owner_exec_only() {
+    let env = Env::new();
+    let image = Fixture::new("Private", "1").build(&env.path("Private.AppImage"));
+    ok(fs::set_permissions(
+        &image,
+        fs::Permissions::from_mode(0o600),
+    ));
+
+    let app = ok(env.install(&image, InstallMode::RegisterInPlace));
+    assert_eq!(mode_of(&app.install_path), 0o700);
 }
