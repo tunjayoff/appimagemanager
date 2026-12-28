@@ -268,17 +268,41 @@ fn c4_app_survives_writing_to_stderr_after_the_launcher_returned() {
 #[test]
 fn immediate_failures_still_report_stderr() {
     let env = Env::new();
-    let app = env.script_app("broken", "#!/bin/sh\necho 'no fuse here' >&2\nexit 3\n");
-    let Err(e) = launch_app(&app, &env.paths, &[]) else {
+    // An extracted app writing "Connection refused" (contains "fuse") must report
+    // ExitedImmediately with its real exit status, never FuseUnavailable.
+    let refused = env.script_app(
+        "refused",
+        "#!/bin/sh\necho 'error: Connection refused by database' >&2\nexit 3\n",
+    );
+    let Err(e) = launch_app(&refused, &env.paths, &[]) else {
         panic!("launch must fail");
     };
     assert!(
-        matches!(e, AimError::FuseUnavailable { ref app_name, ref detail } if app_name == "broken" && detail.contains("no fuse here")),
-        "expected FuseUnavailable, got {e:?}"
+        matches!(
+            e,
+            AimError::ExitedImmediately {
+                ref app_name,
+                ref status,
+                ref detail,
+            } if app_name == "refused"
+                && status.contains('3')
+                && detail.contains("Connection refused by database")
+        ),
+        "expected ExitedImmediately, got {e:?}"
     );
-    let message = e.to_string();
-    assert!(message.contains("no fuse here"), "{message}");
-    assert!(message.contains("Hint:"), "{message}");
+
+    // Extracted apps never use FUSE, even if their output mentions libfuse.so.2.
+    let extracted_fuse = env.script_app(
+        "extracted-fuse",
+        "#!/bin/sh\necho 'dlopen(): error loading libfuse.so.2' >&2\nexit 127\n",
+    );
+    let Err(e) = launch_app(&extracted_fuse, &env.paths, &[]) else {
+        panic!("launch must fail");
+    };
+    assert!(
+        matches!(e, AimError::ExitedImmediately { .. }),
+        "extracted app must not report FuseUnavailable: {e:?}"
+    );
 
     // Stdout-only immediate failures are captured in the launch log and returned as ExitedImmediately.
     let stdout_app = env.script_app(

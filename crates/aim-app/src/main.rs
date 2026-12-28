@@ -1,8 +1,9 @@
+use aim_core::appimage::elf::inspect_elf_header;
 use aim_core::appimage::inspect_appimage;
 use aim_core::integration::launcher::launch_app_with_env;
 use aim_core::model::{
-    APP_VERSION, AppRecord, DefaultInstallMode, InstallMode, LeftoverItem, LeftoverKind,
-    ProgressEvent, ProgressStage, UpdateStatus,
+    APP_VERSION, AppImageFormat, AppRecord, DefaultInstallMode, InstallMode, LeftoverItem,
+    LeftoverKind, ProgressEvent, ProgressStage, UpdateStatus,
 };
 use aim_core::ops::{
     InstallOptions, PurgeMode, check_app_health, check_app_update, download_update_asset,
@@ -361,6 +362,7 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
             dir,
             json,
         } => {
+            let mode_explicit = mode.is_some();
             let install_mode = resolve_install_mode(mode, dir, settings.default_install_mode)?;
             let enable_default_sandbox =
                 settings.default_sandbox && collect_diagnostics().has_bwrap;
@@ -368,7 +370,7 @@ fn run_cli(cmd: Commands) -> Result<ExitCode> {
                 enable_default_sandbox,
                 ..InstallOptions::new(install_mode)
             };
-            return install_files(&paths, &db, &files, &options, json);
+            return install_files(&paths, &db, &files, &options, mode_explicit, json);
         }
         Commands::List { json, check_health } => list_apps(&db, json, check_health)?,
         Commands::Info { target, json } => show_info(&db, &target, json)?,
@@ -618,12 +620,24 @@ fn install_files(
     db: &Database,
     files: &[PathBuf],
     options: &InstallOptions,
+    mode_explicit: bool,
     json: bool,
 ) -> Result<ExitCode> {
     let mut report = Vec::new();
     let mut failures = 0usize;
     for file in files {
-        let result = install_appimage(paths, db, file, options, |ev| {
+        let mut effective = options.clone();
+        if !mode_explicit
+            && effective.mode.is_extracted()
+            && inspect_elf_header(file).is_ok_and(|elf| elf.format == AppImageFormat::Type1Iso9660)
+        {
+            effective.mode = InstallMode::Library;
+            print_error(format_args!(
+                "Note: {} is a Type 1 AppImage and cannot be extracted; installing into the library instead.",
+                sanitize_path(file)
+            ));
+        }
+        let result = install_appimage(paths, db, file, &effective, |ev| {
             info!("[{:>3.0}%] {}", ev.fraction * 100.0, ev.message);
         });
         let source = ("source_file", file.to_string_lossy().into());

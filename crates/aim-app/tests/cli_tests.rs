@@ -757,3 +757,43 @@ fn diagnostics_text_reports_desktop_and_icon_cache_tools() {
         "stdout: {stdout}"
     );
 }
+
+#[test]
+fn install_falls_back_to_library_for_type1_when_default_mode_is_extract() {
+    let sandbox = Sandbox::new();
+    let cfg_dir = sandbox.tmp.path().join("home/.config/appimage-manager");
+    assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
+    assert!(
+        std::fs::write(
+            cfg_dir.join("settings.toml"),
+            "default_install_mode = \"extract_user\"\n"
+        )
+        .is_ok()
+    );
+
+    write_type1_appimage(&sandbox.tmp.path().join("Legacy.AppImage"));
+
+    // Without explicit --mode, a Type 1 AppImage falls back to Library with a notice.
+    let out = sandbox.run(&["install", "Legacy.AppImage", "--json"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = json(&out);
+    assert_eq!(report[0]["install_mode"]["type"], "library");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Type 1 AppImage"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Explicit --mode extract still rejects Type 1 AppImages.
+    let explicit = sandbox.run(&["install", "--mode", "extract", "Legacy.AppImage"]);
+    assert_eq!(explicit.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&explicit.stderr).contains("unsupported AppImage format"),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+}

@@ -40,9 +40,11 @@ sequences and Unicode bidi overrides are escaped in human-readable CLI output.
   (including `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`), AppImage Manager avoids shadowing it by
   using `<slug>-appimage` (or refusing the conflict) instead of placing a colliding wrapper in
   `~/.local/bin` or `/usr/local/bin`.
-- When rewriting `.desktop` entries, localized or shell-expanded `Exec[...]` / `Exec[$e]` keys and
-  `X-KDE-SubstituteUID` / `X-KDE-Username` are stripped so desktop launchers cannot bypass the
-  managed `Exec=` line.
+- When rewriting `.desktop` entries, a strict section allowlist keeps only exact `[Desktop Entry]`
+  (at most once) and `[Desktop Action <name>]` (`A-Za-z0-9-` only), dropping all other sections and
+  malformed `[`-prefixed headers (such as KDE KConfig `[\x44esktop Entry]`, `[Desktop Entry]x`,
+  `[Desktop Entry] [x` and `[Desktop Entry][$i]`). Invalid keys, localized/shell-expanded
+  `Exec[...]` / `Exec[$e]` variants, and `X-KDE-SubstituteUID` / `X-KDE-Username` are stripped.
 
 ## System-wide installs
 
@@ -67,7 +69,7 @@ Its security checks enforce:
   expected file type and ownership (`PKEXEC_UID`), and written through temporary files with explicit
   permissions (`0755`/`0644`) and atomic `rename` (never copying special bits or following destination
   symlinks).
-- System-wide upgrades stage into `/opt/appimage-manager/.tmp-*` and swap atomically, restoring the
+- System-wide upgrades stage into `/opt/appimage-manager/.tmp*` and swap atomically, restoring the
   previous version if any step fails.
 - It can also delete apps of version 1 from `/opt/appimage-manager-apps` and `.desktop` files from
   `/usr/share/applications`. Deletions verify AppImage Manager ownership (`.aim_managed`, managed
@@ -109,7 +111,10 @@ When sandboxing is enabled for a user-installed app, both its menu entry and its
 (`~/.local/bin/<slug>`) invoke `appimagemanager run`, so the sandbox is enforced from the terminal as
 well as the desktop menu. Application and profile environment variables (including `[Desktop Action]`
 overrides) are passed via `bwrap --setenv` rather than to `bwrap`'s own environment, preventing
-untrusted variables such as `LD_PRELOAD` from executing outside the sandbox.
+untrusted variables such as `LD_PRELOAD` from executing outside the sandbox. Note that values passed
+through `bwrap --setenv` appear on `bwrap`'s command line and are therefore visible to other local
+users in `/proc/<pid>/cmdline`; do not place secrets or API tokens in a launch profile on shared
+multi-user systems.
 
 | Resource | Inside the sandbox |
 | --- | --- |

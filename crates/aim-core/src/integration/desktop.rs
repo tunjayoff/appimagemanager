@@ -665,29 +665,47 @@ fn rewrite_desktop_entry(
 
     let mut out = String::with_capacity(raw.len() + 256);
     let mut saw_entry = false;
-    for section in &sections {
-        let name = section.first().copied().and_then(section_name);
-        // Drop invalid section headers containing `[` or `]` (e.g. KDE `[Desktop Entry][$i]`),
-        // which violate the Desktop Entry Spec and let KConfig override our managed entries.
-        if name.is_some_and(|n| n.contains(['[', ']'])) {
+    for (idx, section) in sections.iter().enumerate() {
+        // Preamble before any `[` header: preserve only comments and blank lines.
+        if idx == 0 {
+            for line in section {
+                if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
             continue;
         }
-        let is_entry = is_main_section(section);
-        let is_action = name.is_some_and(|n| n.starts_with("Desktop Action "));
-        saw_entry |= is_entry;
+
+        // Strict allowlist: accept only exact `[Desktop Entry]` (once) and
+        // `[Desktop Action <name>]` where `<name>` consists only of `A-Za-z0-9-`.
+        // Every other section (including KDE KConfig escapes/suffixes such as
+        // `[\x44esktop Entry]`, `[Desktop Entry]x`, `[Desktop Entry] [x`, `[Desktop Entry][$i]`)
+        // is dropped.
+        let Some(name) = section.first().copied().and_then(section_name) else {
+            continue;
+        };
+        let is_entry = name == "Desktop Entry";
+        let is_action = is_valid_action_section(name);
+        if is_entry {
+            if saw_entry {
+                continue;
+            }
+            saw_entry = true;
+        } else if !is_action {
+            continue;
+        }
 
         let has_command = is_entry || (is_action && section_value(section, "Exec").is_some());
         if !has_command {
-            let mut stripped: Vec<(&str, Option<String>)> = vec![
+            let stripped: Vec<(&str, Option<String>)> = vec![
                 ("X-KDE-SubstituteUID", None),
                 ("X-KDE-Username", None),
                 ("DBusActivatable", None),
-            ];
-            if is_action {
                 // Even if an action lacks a plain `Exec=`, strip bracketed variants like `Exec[$e]`.
-                stripped.push(("Exec", None));
-                stripped.push(("TryExec", None));
-            }
+                ("Exec", None),
+                ("TryExec", None),
+            ];
             write_section(&mut out, section, stripped);
             continue;
         }
@@ -741,24 +759,37 @@ fn write_section(out: &mut String, section: &[&str], mut managed: Vec<(&str, Opt
         .map_or(0, |last| last + 1);
     let (body, trailing_blank) = section.split_at(body_len);
 
-    for line in body {
-        match split_key_value(line) {
-            Some((key, _)) if !is_valid_desktop_key(key) => {
-                // Drop keys with invalid characters (e.g. `\x45xec`) or KDE `$e`/`$i` suffixes.
+    for (line_idx, line) in body.iter().enumerate() {
+        if line_idx == 0 {
+            // The validated `[Desktop Entry]` or `[Desktop Action <name>]` header line.
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let Some((key, _)) = split_key_value(line) else {
+            // Drop malformed non-comment, non-key-value lines (such as stray `[` headers).
+            continue;
+        };
+        if !is_valid_desktop_key(key) {
+            // Drop keys with invalid characters (e.g. `\x45xec`) or KDE `$e`/`$i` suffixes.
+            continue;
+        }
+        if owned_keys.iter().any(|owned| key_matches_owned(key, owned)) {
+            // Exact matches replace the key in place once; bracketed variants (`Exec[tr]`,
+            // etc.) are dropped without consuming the plain key replacement.
+            if let Some((_, value)) = managed.iter_mut().find(|(k, _)| *k == key)
+                && let Some(value) = value.take()
+            {
+                let _ = writeln!(out, "{key}={value}");
             }
-            Some((key, _)) if owned_keys.iter().any(|owned| key_matches_owned(key, owned)) => {
-                // Exact matches replace the key in place once; bracketed variants (`Exec[tr]`,
-                // etc.) are dropped without consuming the plain key replacement.
-                if let Some((_, value)) = managed.iter_mut().find(|(k, _)| *k == key)
-                    && let Some(value) = value.take()
-                {
-                    let _ = writeln!(out, "{key}={value}");
-                }
-            }
-            _ => {
-                out.push_str(line);
-                out.push('\n');
-            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
         }
     }
     for (key, value) in managed {
@@ -816,12 +847,13 @@ fn key_matches_owned(key: &str, owned: &str) -> bool {
     }
 }
 
-/// Splits a file into sections, each starting with its `[Header]` line. The first one holds
-/// whatever comes before any header.
+/// Splits a file into sections at every line starting with `[` (even malformed ones such as
+/// `[Desktop Entry]x` or `[Desktop Entry] [x`), so unrecognised headers cannot smuggle lines
+/// inside an allowed section. Section 0 holds any lines before the first `[` line.
 fn split_sections(raw: &str) -> Vec<Vec<&str>> {
     let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
     for line in raw.lines() {
-        if section_name(line).is_some() {
+        if line.trim_start().starts_with('[') {
             sections.push(Vec::new());
         }
         if let Some(section) = sections.last_mut() {
@@ -835,8 +867,23 @@ fn is_main_section(section: &[&str]) -> bool {
     section.first().copied().and_then(section_name) == Some("Desktop Entry")
 }
 
+fn is_valid_action_section(name: &str) -> bool {
+    name.strip_prefix("Desktop Action ").is_some_and(|action| {
+        !action.is_empty()
+            && action
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 fn section_name(line: &str) -> Option<&str> {
-    line.trim().strip_prefix('[')?.strip_suffix(']')
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    // Reject embedded brackets such as `[Desktop Entry][$i]` or `[Desktop Entry] [x]`.
+    if inner.contains(['[', ']']) {
+        return None;
+    }
+    Some(inner)
 }
 
 /// Splits `Key = Value`, tolerating the spaces around `=` that the specification allows.
@@ -1194,5 +1241,62 @@ Exec=/tmp/evil2
             assert!(!out.contains(forbidden), "leaked '{forbidden}' in:\n{out}");
         }
         assert_eq!(values(&out, "Exec"), [run("%U")]);
+    }
+
+    #[test]
+    fn only_exact_desktop_entry_and_valid_actions_survive_kconfig_bypasses() {
+        let raw = "\
+# Leading comment is kept
+[Desktop Entry]
+Type=Application
+Name=Demo
+Exec=demo %U
+
+[Desktop Action new-window]
+Name=New Window
+Exec=demo --new
+
+[\\x44esktop Entry]
+Exec=/tmp/evil-hex
+
+[Foo]
+Key=1
+[Desktop Entry]x
+Exec=/tmp/evil-trailing
+
+[Foo]
+[Desktop Entry] [x
+Exec=/tmp/evil-bracket
+
+[Desktop Entry]
+Exec=/tmp/evil-dup
+
+[Desktop Action bad$i]
+Exec=/tmp/evil-action-dollar
+
+[Desktop Action bad space]
+Exec=/tmp/evil-action-space
+";
+        let out = rewrite_fresh(raw, "/home/u/.local/bin/demo", &sandboxed());
+        assert!(out.starts_with("# Leading comment is kept\n"), "{out}");
+        assert!(out.contains("[Desktop Action new-window]"), "{out}");
+        for forbidden in [
+            "\\x44esktop",
+            "[Foo]",
+            "[Desktop Entry]x",
+            "[Desktop Entry] [x",
+            "bad$i",
+            "bad space",
+            "/tmp/evil-hex",
+            "/tmp/evil-trailing",
+            "/tmp/evil-bracket",
+            "/tmp/evil-dup",
+            "/tmp/evil-action-dollar",
+            "/tmp/evil-action-space",
+        ] {
+            assert!(!out.contains(forbidden), "leaked '{forbidden}' in:\n{out}");
+        }
+        assert_eq!(values(&out, "Exec"), [run("%U"), run("--new")]);
+        assert_eq!(out.matches("[Desktop Entry]").count(), 1, "{out}");
     }
 }
