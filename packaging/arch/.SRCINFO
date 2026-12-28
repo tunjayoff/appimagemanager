@@ -1,6 +1,6 @@
 pkgbase = appimagemanager
 	pkgdesc = Install, update, and remove AppImages on Linux
-	pkgver = 2.0.0
+	pkgver = 2.0.1
 	pkgrel = 1
 	url = https://github.com/tunjayoff/appimagemanager
 	arch = x86_64
@@ -17,7 +17,7 @@ pkgbase = appimagemanager
 	optdepends = fuse3: Alternative FUSE implementation
 	optdepends = bubblewrap: Optional per-app sandboxing
 	options = !lto
-	source = appimagemanager-2.0.0.tar.gz::https://github.com/tunjayoff/appimagemanager/archive/v2.0.0.tar.gz
+	source = appimagemanager-2.0.1.tar.gz::https://github.com/tunjayoff/appimagemanager/archive/v2.0.1.tar.gz
 	sha256sums = SKIP
 
 pkgname = appimagemanager

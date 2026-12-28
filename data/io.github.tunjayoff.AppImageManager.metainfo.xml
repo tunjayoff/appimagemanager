@@ -55,6 +55,18 @@
   </developer>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.0.1" date="2026-12-28">
+      <url type="details">https://github.com/tunjayoff/appimagemanager/blob/main/CHANGELOG.md</url>
+      <description>
+        <p>Security hardening, reliability fixes and interface improvements across the core, CLI and GTK 4 window.</p>
+        <ul>
+          <li>Hardened SquashFS extraction, root helper atomic upgrades and Bubblewrap sandbox isolation</li>
+          <li>Added startup error dialog, dialog-aware notifications, update cancellation and renamed-app upgrades</li>
+          <li>Improved GitHub update channels, rate-limit handling, FUSE 2 detection and CLI preference parity</li>
+          <li>Updated the 256x256 application icon to match the scalable SVG and unified Turkish terminology</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0" date="2026-12-26">
       <url type="details">https://github.com/tunjayoff/appimagemanager/blob/main/CHANGELOG.md</url>
       <description>

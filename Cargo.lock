@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aim-app"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aim-core",
  "aim-gui",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "aim-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "backhand",
  "chrono",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "aim-gui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aim-core",
  "async-channel",
